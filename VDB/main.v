@@ -13,7 +13,7 @@ fn main() {
 		max_wal_records: cfg.max_wal_records
 		max_wal_bytes:   cfg.max_wal_bytes
 	}
-	mut server := networking.new_server_with_policy(cfg.listen_addr, cfg.data_dir, policy) or {
+	mut server := networking.new_server_with_policy(cfg.listen_addr, cfg.data_dir, cfg.password, policy) or {
 		eprintln('startup error: ${err.msg()}')
 		exit(1)
 	}

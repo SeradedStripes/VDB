@@ -19,6 +19,7 @@ pub struct Config {
 pub:
 	data_dir        string = './vdb_data'
 	listen_addr     string = '127.0.0.1:7680'
+	password        string
 	max_wal_records int
 	max_wal_bytes   u64
 }
@@ -26,6 +27,7 @@ pub:
 // Loads runtime settings from environment variables.
 // VDB_DATA_DIR sets the database directory.
 // VDB_LISTEN_ADDR sets the TCP listen address.
+// VDB_PASSWORD sets the required connection password.
 // VDB_MAX_WAL_RECORDS and VDB_MAX_WAL_BYTES configure compaction thresholds.
 pub fn load() !Config {
 	mut cfg := Config{}
@@ -68,8 +70,18 @@ pub fn load() !Config {
 	if cfg.data_dir.len == 0 {
 		return error('VDB_DATA_DIR must not be empty')
 	}
+	password := os.getenv('VDB_PASSWORD')
+	if password.len > 0 {
+		cfg = Config{
+			...cfg
+			password: password
+		}
+	}
 	if cfg.listen_addr.len == 0 {
 		return error('VDB_LISTEN_ADDR must not be empty')
+	}
+	if cfg.password.len < 16 || cfg.password.len > 64 {
+		return error('VDB_PASSWORD must be 16 to 64 characters')
 	}
 	return cfg
 }

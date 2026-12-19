@@ -3,6 +3,7 @@ module networking
 import lifecycle
 import maintenance
 import net
+import planner
 import protocol
 
 // A TCP server driving one owned lifecycle session.
@@ -10,8 +11,9 @@ import protocol
 // Session execution itself is serialized by the lifecycle session lock.
 pub struct Server {
 pub:
-	addr   string
-	policy maintenance.CheckpointPolicy
+	addr     string
+	password string
+	policy   maintenance.CheckpointPolicy
 pub mut:
 	session lifecycle.Session
 	port    int
@@ -19,18 +21,22 @@ pub mut:
 
 // Creates a server bound to an address and a database directory.
 // The database is opened immediately and owned by the server.
-pub fn new_server(addr string, dir string) !Server {
-	return new_server_with_policy(addr, dir, maintenance.CheckpointPolicy{})
+pub fn new_server(addr string, dir string, password string) !Server {
+	return new_server_with_policy(addr, dir, password, maintenance.CheckpointPolicy{})
 }
 
 // Creates a server bound to an address and a database directory with a compaction policy.
-pub fn new_server_with_policy(addr string, dir string, policy maintenance.CheckpointPolicy) !Server {
+pub fn new_server_with_policy(addr string, dir string, password string, policy maintenance.CheckpointPolicy) !Server {
+	if password.len > 0 && (password.len < 16 || password.len > 64) {
+		return error('password must be 16 to 64 characters')
+	}
 	session := lifecycle.open(dir)!
 	return Server{
-		addr:    addr
-		policy:  policy
-		session: session
-		port:    0
+		addr:     addr
+		password: password
+		policy:   policy
+		session:  session
+		port:     0
 	}
 }
 
@@ -47,10 +53,22 @@ fn (mut s Server) handle_request(text string) string {
 	return protocol.encode_success(outcomes)
 }
 
+fn password_matches(expected string, provided string) bool {
+	if expected.len != provided.len {
+		return false
+	}
+	mut diff := u8(0)
+	for i := 0; i < expected.len; i++ {
+		diff |= expected[i] ^ provided[i]
+	}
+	return diff == 0
+}
+
 fn (mut s Server) handle_connection(conn &net.TcpConn) ! {
 	mut decoder := protocol.FrameDecoder{
 		buf: []u8{}
 	}
+	mut authed := s.password.len == 0
 	mut buf := []u8{len: 4096}
 	for {
 		n := conn.read(mut buf)!
@@ -59,7 +77,24 @@ fn (mut s Server) handle_connection(conn &net.TcpConn) ! {
 		}
 		payloads := decoder.feed(buf[..n])!
 		for payload in payloads {
-			response := s.handle_request(payload)
+			mut response := ''
+			if s.password.len > 0 && !authed {
+				if payload.starts_with('AUTH ') {
+					provided := payload[5..]
+					if password_matches(s.password, provided) {
+						authed = true
+						response = protocol.encode_success([]planner.QueryResult{})
+					} else {
+						response = protocol.encode_error('authentication failed')
+					}
+				} else {
+					response = protocol.encode_error('authentication required')
+				}
+			} else if s.password.len > 0 && payload.starts_with('AUTH ') {
+				response = protocol.encode_error('already authenticated')
+			} else {
+				response = s.handle_request(payload)
+			}
 			conn.write(protocol.encode_frame(response))!
 		}
 	}

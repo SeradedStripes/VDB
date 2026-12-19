@@ -31,7 +31,7 @@ fn create_and_insert() string {
 
 fn test_handle_request_roundtrip() {
 	dir := fresh_dir('vdb_networking_handle')
-	mut s := new_server('127.0.0.1:0', dir) or { panic(err.msg()) }
+	mut s := new_server('127.0.0.1:0', dir, 'test-password-16') or { panic(err.msg()) }
 	resp := protocol.decode_response(s.handle_request(create_and_insert())) or { panic(err.msg()) }
 	assert resp.ok
 	assert resp.queries.len == 0
@@ -44,7 +44,7 @@ fn test_handle_request_roundtrip() {
 
 fn test_handle_request_errors() {
 	dir := fresh_dir('vdb_networking_errors')
-	mut s := new_server('127.0.0.1:0', dir) or { panic(err.msg()) }
+	mut s := new_server('127.0.0.1:0', dir, 'test-password-16') or { panic(err.msg()) }
 	resp := protocol.decode_response(s.handle_request('DATA.FROB users/')) or { panic(err.msg()) }
 	assert resp.ok == false
 	assert resp.error_message.contains('unknown DATA opcode')
@@ -57,6 +57,10 @@ fn test_handle_request_errors() {
 fn run_server(mut s &Server, done chan bool) {
 	s.serve(1) or { panic(err.msg()) }
 	done <- true
+}
+
+fn auth_frame(password string) []u8 {
+	return protocol.encode_frame('AUTH ${password}')
 }
 
 fn read_one_frame(mut conn &net.TcpConn) string {
@@ -78,7 +82,7 @@ fn read_one_frame(mut conn &net.TcpConn) string {
 
 fn test_socket_roundtrip() {
 	dir := fresh_dir('vdb_networking_socket')
-	mut server := new_server('127.0.0.1:0', dir) or { panic(err.msg()) }
+	mut server := new_server('127.0.0.1:0', dir, 'test-password-16') or { panic(err.msg()) }
 	done := chan bool{}
 	go run_server(mut &server, done)
 	for server.port == 0 {
@@ -86,6 +90,9 @@ fn test_socket_roundtrip() {
 	}
 	mut client := net.dial_tcp('127.0.0.1:${server.port}') or { panic(err.msg()) }
 	client.set_read_timeout(5 * time.second)
+	client.write(auth_frame('test-password-16')) or { panic(err.msg()) }
+	auth_resp := protocol.decode_response(read_one_frame(mut client)) or { panic(err.msg()) }
+	assert auth_resp.ok
 	client.write(protocol.encode_frame(create_and_insert())) or { panic(err.msg()) }
 	resp := protocol.decode_response(read_one_frame(mut client)) or { panic(err.msg()) }
 	assert resp.ok
@@ -115,7 +122,7 @@ fn run_server_n(mut s &Server, max_connections int, done chan bool) {
 
 fn test_socket_parallel_connections() {
 	dir := fresh_dir('vdb_networking_parallel')
-	mut server := new_server('127.0.0.1:0', dir) or { panic(err.msg()) }
+	mut server := new_server('127.0.0.1:0', dir, 'test-password-16') or { panic(err.msg()) }
 	done := chan bool{}
 	go run_server_n(mut &server, 2, done)
 	for server.port == 0 {
@@ -125,6 +132,12 @@ fn test_socket_parallel_connections() {
 	mut client2 := net.dial_tcp('127.0.0.1:${server.port}') or { panic(err.msg()) }
 	client1.set_read_timeout(5 * time.second)
 	client2.set_read_timeout(5 * time.second)
+	client1.write(auth_frame('test-password-16')) or { panic(err.msg()) }
+	auth1 := protocol.decode_response(read_one_frame(mut client1)) or { panic(err.msg()) }
+	assert auth1.ok
+	client2.write(auth_frame('test-password-16')) or { panic(err.msg()) }
+	auth2 := protocol.decode_response(read_one_frame(mut client2)) or { panic(err.msg()) }
+	assert auth2.ok
 	client1.write(protocol.encode_frame(create_and_insert())) or { panic(err.msg()) }
 	resp := protocol.decode_response(read_one_frame(mut client1)) or { panic(err.msg()) }
 	assert resp.ok
@@ -149,4 +162,76 @@ fn test_socket_parallel_connections() {
 	got := <-done
 	assert got == true
 	close(mut server) or { panic(err.msg()) }
+}
+
+fn test_socket_requires_auth() {
+	dir := fresh_dir('vdb_networking_auth_required')
+	mut server := new_server('127.0.0.1:0', dir, 'test-password-16') or { panic(err.msg()) }
+	done := chan bool{}
+	go run_server(mut &server, done)
+	for server.port == 0 {
+		time.sleep(10 * time.millisecond)
+	}
+	mut client := net.dial_tcp('127.0.0.1:${server.port}') or { panic(err.msg()) }
+	client.set_read_timeout(5 * time.second)
+	client.write(protocol.encode_frame('DATA.QUERY ALL FROM users/')) or { panic(err.msg()) }
+	resp := protocol.decode_response(read_one_frame(mut client)) or { panic(err.msg()) }
+	assert resp.ok == false
+	assert resp.error_message.contains('authentication required')
+	client.close() or { panic(err.msg()) }
+	got := <-done
+	assert got == true
+	close(mut server) or { panic(err.msg()) }
+}
+
+fn test_socket_rejects_wrong_password() {
+	dir := fresh_dir('vdb_networking_auth_wrong')
+	mut server := new_server('127.0.0.1:0', dir, 'test-password-16') or { panic(err.msg()) }
+	done := chan bool{}
+	go run_server(mut &server, done)
+	for server.port == 0 {
+		time.sleep(10 * time.millisecond)
+	}
+	mut client := net.dial_tcp('127.0.0.1:${server.port}') or { panic(err.msg()) }
+	client.set_read_timeout(5 * time.second)
+	client.write(auth_frame('wrong-password-16')) or { panic(err.msg()) }
+	resp := protocol.decode_response(read_one_frame(mut client)) or { panic(err.msg()) }
+	assert resp.ok == false
+	assert resp.error_message.contains('authentication failed')
+	client.close() or { panic(err.msg()) }
+	got := <-done
+	assert got == true
+	close(mut server) or { panic(err.msg()) }
+}
+
+fn test_socket_rejects_double_auth() {
+	dir := fresh_dir('vdb_networking_auth_double')
+	mut server := new_server('127.0.0.1:0', dir, 'test-password-16') or { panic(err.msg()) }
+	done := chan bool{}
+	go run_server(mut &server, done)
+	for server.port == 0 {
+		time.sleep(10 * time.millisecond)
+	}
+	mut client := net.dial_tcp('127.0.0.1:${server.port}') or { panic(err.msg()) }
+	client.set_read_timeout(5 * time.second)
+	client.write(auth_frame('test-password-16')) or { panic(err.msg()) }
+	resp := protocol.decode_response(read_one_frame(mut client)) or { panic(err.msg()) }
+	assert resp.ok
+	client.write(auth_frame('test-password-16')) or { panic(err.msg()) }
+	resp2 := protocol.decode_response(read_one_frame(mut client)) or { panic(err.msg()) }
+	assert resp2.ok == false
+	assert resp2.error_message.contains('already authenticated')
+	client.close() or { panic(err.msg()) }
+	got := <-done
+	assert got == true
+	close(mut server) or { panic(err.msg()) }
+}
+
+fn test_new_server_rejects_short_password() {
+	dir := fresh_dir('vdb_networking_short_pw')
+	new_server('127.0.0.1:0', dir, 'short') or {
+		assert err.msg().contains('16 to 64')
+		return
+	}
+	assert false
 }
