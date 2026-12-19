@@ -1,6 +1,7 @@
 module networking
 
 import lifecycle
+import logging
 import maintenance
 import net
 import os
@@ -21,6 +22,7 @@ pub:
 pub mut:
 	session lifecycle.Session
 	port    int
+	logger  logging.Logger
 }
 
 // Creates a server bound to an address and a database directory.
@@ -31,6 +33,11 @@ pub fn new_server(addr string, dir string, password string) !Server {
 
 // Creates a server bound to an address and a database directory with a compaction policy.
 pub fn new_server_with_policy(addr string, dir string, password string, policy maintenance.CheckpointPolicy) !Server {
+	return new_server_full(addr, dir, password, policy, logging.new_null_logger('net'))
+}
+
+// Creates a server with explicit policy and logger.
+pub fn new_server_full(addr string, dir string, password string, policy maintenance.CheckpointPolicy, logger logging.Logger) !Server {
 	if password.len > 0 && (password.len < 16 || password.len > 64) {
 		return error('password must be 16 to 64 characters')
 	}
@@ -43,6 +50,7 @@ pub fn new_server_with_policy(addr string, dir string, password string, policy m
 		port:      0
 		stop_flag: stdatomic.new_atomic(0)
 		listen_fd: stdatomic.new_atomic(-1)
+		logger:    logger
 	}
 }
 
@@ -66,9 +74,16 @@ pub fn close(mut s Server) ! {
 
 fn (mut s Server) handle_request(text string) string {
 	outcomes := lifecycle.execute_text(mut s.session, text) or {
+		s.logger.warn('request failed', logging.str_field('error', err.msg()))
 		return protocol.encode_error(err.msg())
 	}
-	lifecycle.compact_if_needed(mut s.session, s.policy) or {}
+	compacted := lifecycle.compact_if_needed(mut s.session, s.policy) or {
+		s.logger.warn('compaction failed', logging.str_field('error', err.msg()))
+		false
+	}
+	if compacted {
+		s.logger.info('wal compacted', logging.str_field('dir', s.session.dir))
+	}
 	return protocol.encode_success(outcomes)
 }
 
@@ -102,11 +117,14 @@ fn (mut s Server) handle_connection(conn &net.TcpConn) ! {
 					provided := payload[5..]
 					if password_matches(s.password, provided) {
 						authed = true
+						s.logger.info('client authenticated')
 						response = protocol.encode_success([]planner.QueryResult{})
 					} else {
+						s.logger.warn('authentication failed')
 						response = protocol.encode_error('authentication failed')
 					}
 				} else {
+					s.logger.warn('request rejected before authentication')
 					response = protocol.encode_error('authentication required')
 				}
 			} else if s.password.len > 0 && payload.starts_with('AUTH ') {
@@ -172,6 +190,7 @@ pub fn (mut s Server) serve_forever() ! {
 	port := addr.port()!
 	s.port = int(port)
 	s.listen_fd.store(listener.sock.handle)
+	s.logger.info('listening', logging.str_field('addr', s.addr), logging.int_field('port', s.port))
 	for {
 		if s.stop_flag.load() == 1 {
 			break
@@ -189,4 +208,5 @@ pub fn (mut s Server) serve_forever() ! {
 	if !stopped {
 		listener.close() or {}
 	}
+	s.logger.info('server stopped', logging.bool_field('stopped', stopped))
 }
