@@ -4,7 +4,7 @@ VDB is a Database written entirely in V. It uses a custom V based Query Language
 
 ## Status
 
-CDB is in early development.
+VDB is in early development.
 
 ## What is does
 
