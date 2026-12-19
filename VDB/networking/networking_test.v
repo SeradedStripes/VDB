@@ -107,3 +107,46 @@ fn test_socket_roundtrip() {
 	assert out[0].rows[0][0].string_value == 'Ada'
 	lifecycle.close(mut session) or { panic(err.msg()) }
 }
+
+fn run_server_n(mut s &Server, max_connections int, done chan bool) {
+	s.serve(max_connections) or { panic(err.msg()) }
+	done <- true
+}
+
+fn test_socket_parallel_connections() {
+	dir := fresh_dir('vdb_networking_parallel')
+	mut server := new_server('127.0.0.1:0', dir) or { panic(err.msg()) }
+	done := chan bool{}
+	go run_server_n(mut &server, 2, done)
+	for server.port == 0 {
+		time.sleep(10 * time.millisecond)
+	}
+	mut client1 := net.dial_tcp('127.0.0.1:${server.port}') or { panic(err.msg()) }
+	mut client2 := net.dial_tcp('127.0.0.1:${server.port}') or { panic(err.msg()) }
+	client1.set_read_timeout(5 * time.second)
+	client2.set_read_timeout(5 * time.second)
+	client1.write(protocol.encode_frame(create_and_insert())) or { panic(err.msg()) }
+	resp := protocol.decode_response(read_one_frame(mut client1)) or { panic(err.msg()) }
+	assert resp.ok
+	client2.write(protocol.encode_frame('DATA.QUERY name FROM users/')) or { panic(err.msg()) }
+	resp2 := protocol.decode_response(read_one_frame(mut client2)) or { panic(err.msg()) }
+	assert resp2.ok
+	assert resp2.queries[0].rows.len == 1
+	client2.write(protocol.encode_frame(prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 2/',
+		'\tname /str/ = "Bo"/',
+		'DATA/',
+	]))) or { panic(err.msg()) }
+	resp3 := protocol.decode_response(read_one_frame(mut client2)) or { panic(err.msg()) }
+	assert resp3.ok
+	client1.write(protocol.encode_frame('DATA.QUERY name FROM users/')) or { panic(err.msg()) }
+	resp4 := protocol.decode_response(read_one_frame(mut client1)) or { panic(err.msg()) }
+	assert resp4.ok
+	assert resp4.queries[0].rows.len == 2
+	client1.close() or { panic(err.msg()) }
+	client2.close() or { panic(err.msg()) }
+	got := <-done
+	assert got == true
+	close(mut server) or { panic(err.msg()) }
+}

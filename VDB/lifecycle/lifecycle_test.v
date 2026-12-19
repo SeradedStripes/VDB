@@ -1,5 +1,6 @@
 module lifecycle
 
+import concurrency
 import os
 import planner
 import recovery
@@ -140,4 +141,55 @@ fn test_empty_dir_rejected() {
 	open('') or {
 		assert err.msg().contains('must not be empty')
 	}
+}
+
+fn test_shared_registry_double_open_rejected() {
+	dir := fresh_dir('vdb_lifecycle_registry')
+	mut registry := concurrency.new_registry()
+	mut s1 := open_with_registry(dir, mut registry) or { panic(err.msg()) }
+	open_with_registry(dir, mut registry) or {
+		assert err.msg().contains('already open')
+	}
+	close(mut s1) or { panic(err.msg()) }
+	mut s2 := open_with_registry(dir, mut registry) or { panic(err.msg()) }
+	close(mut s2) or { panic(err.msg()) }
+}
+
+fn insert_worker(mut s &Session, id int, done chan bool) {
+	input := prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = ${id}/',
+		'DATA/',
+	])
+	execute_text(mut s, input) or { panic(err.msg()) }
+	done <- true
+}
+
+fn test_concurrent_inserts_same_session() {
+	dir := fresh_dir('vdb_lifecycle_concurrent')
+	mut s := open(dir) or { panic(err.msg()) }
+	_ = exec_text(mut s, prog([
+		'TABLE.CREATE users/',
+		'\tid /i64//',
+		'TABLE/',
+	]))
+	done := chan bool{cap: 8}
+	for i := 0; i < 8; i++ {
+		go insert_worker(mut &s, i, done)
+	}
+	for i := 0; i < 8; i++ {
+		_ = <-done
+	}
+	out := exec_text(mut s, 'DATA.QUERY ALL FROM users/')
+	assert out[0].rows.len == 8
+	mut sum := i64(0)
+	for row in out[0].rows {
+		sum += row[0].int_value
+	}
+	assert sum == 28
+	close(mut s) or { panic(err.msg()) }
+	mut s2 := open(dir) or { panic(err.msg()) }
+	out2 := exec_text(mut s2, 'DATA.QUERY ALL FROM users/')
+	assert out2[0].rows.len == 8
+	close(mut s2) or { panic(err.msg()) }
 }
