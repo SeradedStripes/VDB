@@ -2,6 +2,7 @@ module recovery
 
 import os
 import planner
+import storage
 import vql
 import wal
 
@@ -137,4 +138,55 @@ fn test_tx_commit_and_rollback_survive_reopen() {
 	assert names.len == 2
 	assert names[0] == 'Ada'
 	assert names[1] == 'Bo'
+}
+
+fn test_compact_clears_wal_and_preserves_data() {
+	dir := fresh_dir('vdb_recovery_compact')
+	mut db := planner.new_database()
+	mut wal_records := 0
+	wal_records = exec_persistent(mut db, dir, create_and_insert_ada(), wal_records).wal_records
+	wal_records = exec_persistent(mut db, dir, prog(insert_bo_lines()), wal_records).wal_records
+	assert wal_records == 3
+	wal_records = compact(db, dir, wal_records) or { panic(err.msg()) }
+	assert wal_records == 0
+	records := wal.read_records(dir) or { panic(err.msg()) }
+	assert records.payloads.len == 0
+	assert records.total_bytes == 0
+	reopened := open(dir) or { panic(err.msg()) }
+	assert reopened.wal_records == 0
+	mut db2 := reopened.db
+	names := query_names(mut db2)
+	assert names.len == 2
+	assert names[0] == 'Ada'
+	assert names[1] == 'Bo'
+}
+
+fn test_compact_then_write_then_reopen() {
+	dir := fresh_dir('vdb_recovery_compact_then_write')
+	mut db := planner.new_database()
+	mut wal_records := 0
+	wal_records = exec_persistent(mut db, dir, create_and_insert_ada(), wal_records).wal_records
+	wal_records = compact(db, dir, wal_records) or { panic(err.msg()) }
+	wal_records = exec_persistent(mut db, dir, prog(insert_bo_lines()), wal_records).wal_records
+	assert wal_records == 1
+	reopened := open(dir) or { panic(err.msg()) }
+	assert reopened.wal_records == 1
+	mut db2 := reopened.db
+	names := query_names(mut db2)
+	assert names.len == 2
+}
+
+fn test_open_tolerates_compaction_window() {
+	dir := fresh_dir('vdb_recovery_compaction_window')
+	mut db := planner.new_database()
+	mut wal_records := 0
+	wal_records = exec_persistent(mut db, dir, create_and_insert_ada(), wal_records).wal_records
+	storage.save(db, dir, wal_records) or { panic(err.msg()) }
+	wal.clear(dir) or { panic(err.msg()) }
+	reopened := open(dir) or { panic(err.msg()) }
+	assert reopened.wal_records == 0
+	mut db2 := reopened.db
+	names := query_names(mut db2)
+	assert names.len == 1
+	assert names[0] == 'Ada'
 }

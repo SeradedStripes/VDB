@@ -121,3 +121,22 @@ pub fn truncate(dir string, valid_bytes int) ! {
 	}
 	os.write_bytes(path, data[..valid_bytes])!
 }
+
+// Clears the WAL in a directory by rewriting it as an empty file.
+// A missing WAL file is left missing.
+pub fn clear(dir string) ! {
+	path := os.join_path(dir, wal_filename)
+	if !os.exists(path) {
+		return
+	}
+	os.write_bytes(path, []u8{})!
+}
+
+// Returns the WAL file size in bytes, or 0 when the file does not exist.
+pub fn file_size(dir string) u64 {
+	path := os.join_path(dir, wal_filename)
+	if !os.exists(path) {
+		return 0
+	}
+	return os.file_size(path)
+}

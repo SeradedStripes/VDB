@@ -1,6 +1,7 @@
 module lifecycle
 
 import concurrency
+import maintenance
 import os
 import planner
 import recovery
@@ -192,4 +193,47 @@ fn test_concurrent_inserts_same_session() {
 	out2 := exec_text(mut s2, 'DATA.QUERY ALL FROM users/')
 	assert out2[0].rows.len == 8
 	close(mut s2) or { panic(err.msg()) }
+}
+
+fn test_compact_resets_wal_and_preserves_data() {
+	dir := fresh_dir('vdb_lifecycle_compact')
+	mut s := open(dir) or { panic(err.msg()) }
+	_ = exec_text(mut s, create_and_insert())
+	_ = exec_text(mut s, prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 2/',
+		'\tname /str/ = "Bo"/',
+		'DATA/',
+	]))
+	assert s.wal_records == 3
+	compact(mut s) or { panic(err.msg()) }
+	assert s.wal_records == 0
+	out := exec_text(mut s, 'DATA.QUERY name FROM users/')
+	assert out[0].rows.len == 2
+	close(mut s) or { panic(err.msg()) }
+	mut s2 := open(dir) or { panic(err.msg()) }
+	out2 := exec_text(mut s2, 'DATA.QUERY name FROM users/')
+	assert out2[0].rows.len == 2
+	close(mut s2) or { panic(err.msg()) }
+}
+
+fn test_compact_if_needed_by_record_count() {
+	dir := fresh_dir('vdb_lifecycle_compact_policy')
+	mut s := open(dir) or { panic(err.msg()) }
+	_ = exec_text(mut s, create_and_insert())
+	_ = exec_text(mut s, prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 2/',
+		'\tname /str/ = "Bo"/',
+		'DATA/',
+	]))
+	policy := maintenance.CheckpointPolicy{
+		max_wal_records: 3
+	}
+	ran := compact_if_needed(mut s, policy) or { panic(err.msg()) }
+	assert ran == true
+	assert s.wal_records == 0
+	ran2 := compact_if_needed(mut s, policy) or { panic(err.msg()) }
+	assert ran2 == false
+	close(mut s) or { panic(err.msg()) }
 }

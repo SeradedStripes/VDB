@@ -1,6 +1,7 @@
 module lifecycle
 
 import concurrency
+import maintenance
 import planner
 import recovery
 import sync
@@ -100,4 +101,34 @@ pub fn close(mut s Session) ! {
 	recovery.checkpoint(s.db, s.dir, s.wal_records)!
 	s.opened = false
 	s.registry.release(s.dir)
+}
+
+// Compacts the WAL by writing a full checkpoint and clearing the WAL.
+// The session lock is held for the whole operation.
+// On success the session WAL record count resets to 0.
+pub fn compact(mut s Session) ! {
+	require_open(s)!
+	s.exec_lock.lock()
+	defer {
+		s.exec_lock.unlock()
+	}
+	s.wal_records = recovery.compact(s.db, s.dir, s.wal_records)!
+}
+
+// Reports whether the session meets the given compaction policy.
+pub fn should_compact(s Session, policy maintenance.CheckpointPolicy) bool {
+	if !s.opened {
+		return false
+	}
+	return maintenance.should_compact(s.wal_records, maintenance.wal_size(s.dir), policy)
+}
+
+// Compacts the session when the policy thresholds are met.
+// Returns true when compaction ran.
+pub fn compact_if_needed(mut s Session, policy maintenance.CheckpointPolicy) !bool {
+	if !should_compact(s, policy) {
+		return false
+	}
+	compact(mut s)!
+	return true
 }

@@ -59,3 +59,26 @@ fn test_checksum_mismatch_stops_replay() {
 	assert result.payloads.len == 1
 	assert result.valid_bytes < result.total_bytes
 }
+
+fn test_clear_removes_records() {
+	dir := fresh_dir('vdb_wal_clear')
+	append(dir, 'first/') or { panic(err.msg()) }
+	append(dir, 'second/') or { panic(err.msg()) }
+	clear(dir) or { panic(err.msg()) }
+	result := read_records(dir) or { panic(err.msg()) }
+	assert result.payloads.len == 0
+	assert result.valid_bytes == 0
+	assert result.total_bytes == 0
+}
+
+fn test_file_size_tracks_bytes() {
+	dir := fresh_dir('vdb_wal_size')
+	assert file_size(dir) == 0
+	append(dir, 'one/') or { panic(err.msg()) }
+	before := file_size(dir)
+	assert before > 0
+	append(dir, 'two/') or { panic(err.msg()) }
+	assert file_size(dir) > before
+	clear(dir) or { panic(err.msg()) }
+	assert file_size(dir) == 0
+}

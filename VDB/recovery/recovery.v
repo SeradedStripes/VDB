@@ -41,23 +41,31 @@ fn is_mutating(stmt vql.Statement) bool {
 // Recovers a database from a snapshot and WAL replay in a directory.
 // The valid WAL prefix is replayed after the records the snapshot already reflects.
 // A torn or corrupt WAL tail is truncated after successful replay.
+// If the snapshot reflects records but the WAL is empty, the snapshot is accepted as a completed compaction and the WAL count resets to zero.
 pub fn open(dir string) !OpenResult {
 	info := storage.load_with_info(dir)!
 	records := wal.read_records(dir)!
+	mut wal_records := records.payloads.len
 	if info.wal_records_applied > records.payloads.len {
-		return error('corrupt wal: snapshot reflects ${info.wal_records_applied} records but wal holds ${records.payloads.len}')
+		if records.payloads.len == 0 {
+			wal_records = 0
+		} else {
+			return error('corrupt wal: snapshot reflects ${info.wal_records_applied} records but wal holds ${records.payloads.len}')
+		}
 	}
 	mut db := info.db
-	for payload in records.payloads[info.wal_records_applied..] {
-		replayed := vql.parse(payload)!
-		planner.execute(mut db, replayed)!
+	if wal_records > 0 {
+		for payload in records.payloads[info.wal_records_applied..] {
+			replayed := vql.parse(payload)!
+			planner.execute(mut db, replayed)!
+		}
 	}
 	if records.valid_bytes < records.total_bytes {
 		wal.truncate(dir, records.valid_bytes)!
 	}
 	return OpenResult{
 		db:          db
-		wal_records: records.payloads.len
+		wal_records: wal_records
 	}
 }
 
@@ -89,9 +97,18 @@ pub fn execute(mut db planner.Database, dir string, program vql.Program, wal_rec
 }
 
 // Writes a snapshot reflecting the given number of WAL records.
-// The WAL itself is not cleared in this milestone.
+// The WAL itself is not cleared.
 // Recovery skips the records the snapshot already reflects.
-// WAL compaction and clearing belong to a later maintenance milestone.
 pub fn checkpoint(db planner.Database, dir string, wal_records_applied int) ! {
 	storage.save(db, dir, wal_records_applied)!
+}
+
+// Compacts the WAL by checkpointing a full snapshot and clearing the WAL.
+// The snapshot is written twice so recovery remains safe if a crash happens between clearing the WAL and rewriting the snapshot header.
+// Returns the new WAL record count, which is always 0 on success.
+pub fn compact(db planner.Database, dir string, wal_records int) !int {
+	storage.save(db, dir, wal_records)!
+	wal.clear(dir)!
+	storage.save(db, dir, 0)!
+	return 0
 }
