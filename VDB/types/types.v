@@ -272,3 +272,44 @@ pub fn decode(text string) !Value {
 	}
 	return error('invalid encoded value ${text}')
 }
+
+// Splits encoded values separated by single spaces.
+// Spaces inside double-quoted strings do not split values.
+pub fn split_values(text string) []string {
+	mut values := []string{}
+	mut cur := ''
+	mut in_str := false
+	mut i := 0
+	for i < text.len {
+		b := text[i]
+		if in_str {
+			cur += text[i..i + 1]
+			if b == `\\` && i + 1 < text.len {
+				cur += text[i + 1..i + 2]
+				i += 2
+				continue
+			}
+			if b == `"` {
+				in_str = false
+			}
+			i++
+			continue
+		}
+		if b == `"` {
+			in_str = true
+			cur += '"'
+			i++
+			continue
+		}
+		if b == ` ` {
+			values << cur
+			cur = ''
+			i++
+			continue
+		}
+		cur += text[i..i + 1]
+		i++
+	}
+	values << cur
+	return values
+}

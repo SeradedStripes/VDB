@@ -129,45 +129,6 @@ fn parse_count(text string) ?int {
 	return acc
 }
 
-fn split_row_values(line string) []string {
-	mut values := []string{}
-	mut cur := ''
-	mut in_str := false
-	mut i := 0
-	for i < line.len {
-		b := line[i]
-		if in_str {
-			cur += line[i..i + 1]
-			if b == `\\` && i + 1 < line.len {
-				cur += line[i + 1..i + 2]
-				i += 2
-				continue
-			}
-			if b == `"` {
-				in_str = false
-			}
-			i++
-			continue
-		}
-		if b == `"` {
-			in_str = true
-			cur += '"'
-			i++
-			continue
-		}
-		if b == ` ` {
-			values << cur
-			cur = ''
-			i++
-			continue
-		}
-		cur += line[i..i + 1]
-		i++
-	}
-	values << cur
-	return values
-}
-
 fn parse_payload(payload string) !planner.Database {
 	mut db := planner.new_database()
 	lines := payload.split('\n')
@@ -237,7 +198,7 @@ fn parse_payload(payload string) !planner.Database {
 			}
 			mut texts := []string{}
 			if rline.len > 4 {
-				texts = split_row_values(rline[4..])
+				texts = types.split_values(rline[4..])
 			}
 			if texts.len != cols.len {
 				return error('corrupt snapshot: row width mismatch in table ${table_name}')
