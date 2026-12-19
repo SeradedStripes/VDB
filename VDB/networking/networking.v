@@ -3,17 +3,21 @@ module networking
 import lifecycle
 import maintenance
 import net
+import os
 import planner
 import protocol
+import sync.stdatomic
 
 // A TCP server driving one owned lifecycle session.
 // Connections are handled in parallel goroutines.
 // Session execution itself is serialized by the lifecycle session lock.
 pub struct Server {
 pub:
-	addr     string
-	password string
-	policy   maintenance.CheckpointPolicy
+	addr      string
+	password  string
+	policy    maintenance.CheckpointPolicy
+	stop_flag &stdatomic.AtomicVal[int] = unsafe { nil }
+	listen_fd &stdatomic.AtomicVal[int] = unsafe { nil }
 pub mut:
 	session lifecycle.Session
 	port    int
@@ -32,11 +36,26 @@ pub fn new_server_with_policy(addr string, dir string, password string, policy m
 	}
 	session := lifecycle.open(dir)!
 	return Server{
-		addr:     addr
-		password: password
-		policy:   policy
-		session:  session
-		port:     0
+		addr:      addr
+		password:  password
+		policy:    policy
+		session:   session
+		port:      0
+		stop_flag: stdatomic.new_atomic(0)
+		listen_fd: stdatomic.new_atomic(-1)
+	}
+}
+
+// Stops accepting new connections and unblocks serve_forever.
+pub fn (s &Server) stop() {
+	s.stop_flag.store(1)
+	fd := s.listen_fd.swap(-1)
+	if fd != -1 {
+		os.fd_close(fd)
+	}
+	if s.port > 0 {
+		mut c := net.dial_tcp('127.0.0.1:${s.port}') or { return }
+		c.close() or {}
 	}
 }
 
@@ -124,15 +143,23 @@ pub fn (mut s Server) serve(max_connections int) ! {
 	addr := listener.addr()!
 	port := addr.port()!
 	s.port = int(port)
+	s.listen_fd.store(listener.sock.handle)
 	done := chan bool{cap: max_connections}
 	for ci := 0; ci < max_connections; ci++ {
-		mut conn := listener.accept()!
+		if s.stop_flag.load() == 1 {
+			break
+		}
+		mut conn := listener.accept() or { break }
 		go connection_worker(&s, conn, done)
 	}
 	for ci := 0; ci < max_connections; ci++ {
 		_ = <-done
 	}
-	listener.close() or {}
+	stopped := s.stop_flag.load() == 1
+	s.listen_fd.store(-1)
+	if !stopped {
+		listener.close() or {}
+	}
 }
 
 // Serves connections until the listener is closed or an accept error occurs.
@@ -144,9 +171,22 @@ pub fn (mut s Server) serve_forever() ! {
 	addr := listener.addr()!
 	port := addr.port()!
 	s.port = int(port)
+	s.listen_fd.store(listener.sock.handle)
 	for {
-		mut conn := listener.accept() or { break }
+		if s.stop_flag.load() == 1 {
+			break
+		}
+		mut conn := listener.accept() or {
+			if s.stop_flag.load() == 1 {
+				break
+			}
+			break
+		}
 		go connection_worker_detached(&s, conn)
 	}
-	listener.close() or {}
+	stopped := s.stop_flag.load() == 1
+	s.listen_fd.store(-1)
+	if !stopped {
+		listener.close() or {}
+	}
 }

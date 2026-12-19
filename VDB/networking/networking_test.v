@@ -235,3 +235,36 @@ fn test_new_server_rejects_short_password() {
 	}
 	assert false
 }
+
+fn run_server_forever(mut s &Server, done chan bool) {
+	s.serve_forever() or { panic(err.msg()) }
+	done <- true
+}
+
+fn test_stop_unblocks_serve_forever() {
+	dir := fresh_dir('vdb_networking_stop')
+	mut server := new_server('127.0.0.1:0', dir, 'test-password-16') or { panic(err.msg()) }
+	done := chan bool{}
+	go run_server_forever(mut &server, done)
+	for server.port == 0 {
+		time.sleep(10 * time.millisecond)
+	}
+	mut client := net.dial_tcp('127.0.0.1:${server.port}') or { panic(err.msg()) }
+	client.set_read_timeout(5 * time.second)
+	client.write(auth_frame('test-password-16')) or { panic(err.msg()) }
+	auth_resp := protocol.decode_response(read_one_frame(mut client)) or { panic(err.msg()) }
+	assert auth_resp.ok
+	client.write(protocol.encode_frame(create_and_insert())) or { panic(err.msg()) }
+	resp := protocol.decode_response(read_one_frame(mut client)) or { panic(err.msg()) }
+	assert resp.ok
+	client.close() or { panic(err.msg()) }
+	server.stop()
+	got := <-done
+	assert got == true
+	close(mut server) or { panic(err.msg()) }
+	mut session := lifecycle.open(dir) or { panic(err.msg()) }
+	out := lifecycle.execute_text(mut session, 'DATA.QUERY name FROM users/') or { panic(err.msg()) }
+	assert out[0].rows.len == 1
+	assert out[0].rows[0][0].string_value == 'Ada'
+	lifecycle.close(mut session) or { panic(err.msg()) }
+}
