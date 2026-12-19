@@ -1,7 +1,14 @@
 FROM alpine:3.25.0
 
+RUN mkdir -p /var/lib/vdb
+
 COPY dist/VDB /usr/local/bin/VDB
 
 RUN chmod 0755 /usr/local/bin/VDB
 
+ENV VDB_DATA_DIR=/var/lib/vdb
+ENV VDB_LISTEN_ADDR=0.0.0.0:7680
+
+EXPOSE 7680
+VOLUME ["/var/lib/vdb"]
 ENTRYPOINT ["/usr/local/bin/VDB"]
