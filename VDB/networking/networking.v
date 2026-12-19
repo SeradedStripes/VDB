@@ -1,6 +1,7 @@
 module networking
 
 import lifecycle
+import maintenance
 import net
 import protocol
 
@@ -9,7 +10,8 @@ import protocol
 // Session execution itself is serialized by the lifecycle session lock.
 pub struct Server {
 pub:
-	addr string
+	addr   string
+	policy maintenance.CheckpointPolicy
 pub mut:
 	session lifecycle.Session
 	port    int
@@ -18,9 +20,15 @@ pub mut:
 // Creates a server bound to an address and a database directory.
 // The database is opened immediately and owned by the server.
 pub fn new_server(addr string, dir string) !Server {
+	return new_server_with_policy(addr, dir, maintenance.CheckpointPolicy{})
+}
+
+// Creates a server bound to an address and a database directory with a compaction policy.
+pub fn new_server_with_policy(addr string, dir string, policy maintenance.CheckpointPolicy) !Server {
 	session := lifecycle.open(dir)!
 	return Server{
 		addr:    addr
+		policy:  policy
 		session: session
 		port:    0
 	}
@@ -35,6 +43,7 @@ fn (mut s Server) handle_request(text string) string {
 	outcomes := lifecycle.execute_text(mut s.session, text) or {
 		return protocol.encode_error(err.msg())
 	}
+	lifecycle.compact_if_needed(mut s.session, s.policy) or {}
 	return protocol.encode_success(outcomes)
 }
 
@@ -62,6 +71,11 @@ fn connection_worker(s &Server, conn &net.TcpConn, done chan bool) {
 	done <- true
 }
 
+fn connection_worker_detached(s &Server, conn &net.TcpConn) {
+	s.handle_connection(conn) or {}
+	conn.close() or {}
+}
+
 // Serves the given number of connections in parallel and then returns.
 // The bound port is published in the port field once listening.
 // A connection-level protocol or IO failure ends only that connection.
@@ -83,5 +97,21 @@ pub fn (mut s Server) serve(max_connections int) ! {
 	for ci := 0; ci < max_connections; ci++ {
 		_ = <-done
 	}
-	listener.close()!
+	listener.close() or {}
+}
+
+// Serves connections until the listener is closed or an accept error occurs.
+// The bound port is published in the port field once listening.
+// Request parse and validation failures are answered with ERR payloads.
+// Connection-level failures end only that connection.
+pub fn (mut s Server) serve_forever() ! {
+	mut listener := net.listen_tcp(.ip, s.addr)!
+	addr := listener.addr()!
+	port := addr.port()!
+	s.port = int(port)
+	for {
+		mut conn := listener.accept() or { break }
+		go connection_worker_detached(&s, conn)
+	}
+	listener.close() or {}
 }
