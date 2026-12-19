@@ -1,0 +1,267 @@
+module planner
+
+import types
+import vql
+
+fn prog(lines []string) string {
+	return lines.join('\n')
+}
+
+fn exec(mut db Database, input string) []QueryResult {
+	p := vql.parse(input) or { panic(err.msg()) }
+	return execute(mut db, p) or { panic(err.msg()) }
+}
+
+fn exec_err(mut db Database, input string) string {
+	p := vql.parse(input) or { panic(err.msg()) }
+	execute(mut db, p) or { return err.msg() }
+	return ''
+}
+
+fn create_users_lines() []string {
+	return [
+		'TABLE.CREATE users/',
+		'\tid /i64//',
+		'\tname /str//',
+		'\tage /i64//',
+		'\tactive /bool//',
+		'\tscore /f64//',
+		'TABLE/',
+	]
+}
+
+fn insert_user_lines(id int, name string, age int, active bool, score string) []string {
+	active_word := if active { 'true' } else { 'false' }
+	return [
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = ${id}/',
+		'\tname /str/ = "${name}"/',
+		'\tage /i64/ = ${age}/',
+		'\tactive /bool/ = ${active_word}/',
+		'\tscore /f64/ = ${score}/',
+		'DATA/',
+	]
+}
+
+fn seed_one(mut db Database) {
+	mut lines := create_users_lines()
+	lines << insert_user_lines(1, 'Ada', 36, true, '3.5')
+	_ = exec(mut db, prog(lines))
+}
+
+fn seed_three(mut db Database) {
+	mut lines := create_users_lines()
+	lines << insert_user_lines(1, 'Ada', 36, true, '3.5')
+	lines << insert_user_lines(2, 'Bo', 17, false, '1.5')
+	lines << insert_user_lines(3, 'Cy', 44, true, '4.5')
+	_ = exec(mut db, prog(lines))
+}
+
+fn test_create_insert_query_all() {
+	mut db := new_database()
+	seed_one(mut db)
+	out := exec(mut db, 'DATA.QUERY ALL FROM users/')
+	assert out.len == 1
+	assert out[0].columns.len == 5
+	assert out[0].columns[1] == 'name'
+	assert out[0].rows.len == 1
+	assert out[0].rows[0][0].int_value == 1
+	assert out[0].rows[0][1].string_value == 'Ada'
+	assert out[0].rows[0][2].int_value == 36
+	assert out[0].rows[0][3].bool_value == true
+	assert out[0].rows[0][4].float_value == 3.5
+	assert out[0].rows[0][1].kind == types.Kind.string
+}
+
+fn test_query_projection_order() {
+	mut db := new_database()
+	seed_one(mut db)
+	out := exec(mut db, 'DATA.QUERY name, id FROM users/')
+	assert out[0].columns.len == 2
+	assert out[0].columns[0] == 'name'
+	assert out[0].columns[1] == 'id'
+	assert out[0].rows[0][0].string_value == 'Ada'
+	assert out[0].rows[0][1].int_value == 1
+}
+
+fn test_query_where_filters_rows() {
+	mut db := new_database()
+	seed_three(mut db)
+	out := exec(mut db, 'DATA.QUERY name FROM users WHERE age /i64/ >= 18/')
+	assert out[0].rows.len == 2
+	assert out[0].rows[0][0].string_value == 'Ada'
+	assert out[0].rows[1][0].string_value == 'Cy'
+}
+
+fn test_bracketed_condition_semantics() {
+	mut db := new_database()
+	seed_three(mut db)
+	out := exec(mut db, 'DATA.QUERY name FROM users WHERE (age /i64/ >= 18 AND active /bool/ == true) OR id /i64/ == 2/')
+	assert out[0].rows.len == 3
+	out2 := exec(mut db, 'DATA.QUERY name FROM users WHERE age /i64/ >= 18 AND (active /bool/ == true OR id /i64/ == 2)/')
+	assert out2[0].rows.len == 2
+	assert out2[0].rows[0][0].string_value == 'Ada'
+	assert out2[0].rows[1][0].string_value == 'Cy'
+}
+
+fn test_update_only_matching_rows() {
+	mut db := new_database()
+	seed_three(mut db)
+	_ = exec(mut db, 'DATA.UPDATE users SET age /i64/ = 99 WHERE active /bool/ == false/')
+	out := exec(mut db, 'DATA.QUERY name, age FROM users/')
+	assert out[0].rows[0][1].int_value == 36
+	assert out[0].rows[1][1].int_value == 99
+	assert out[0].rows[2][1].int_value == 44
+}
+
+fn test_update_multiple_assignments() {
+	mut db := new_database()
+	seed_one(mut db)
+	_ = exec(mut db, 'DATA.UPDATE users SET age /i64/ = 37, active /bool/ = false WHERE id /i64/ == 1/')
+	out := exec(mut db, 'DATA.QUERY age, active FROM users/')
+	assert out[0].rows[0][0].int_value == 37
+	assert out[0].rows[0][1].bool_value == false
+}
+
+fn test_delete_only_matching_rows() {
+	mut db := new_database()
+	seed_three(mut db)
+	_ = exec(mut db, 'DATA.DELETE FROM users WHERE age /i64/ < 18/')
+	out := exec(mut db, 'DATA.QUERY name FROM users/')
+	assert out[0].rows.len == 2
+	assert out[0].rows[0][0].string_value == 'Ada'
+	assert out[0].rows[1][0].string_value == 'Cy'
+}
+
+fn test_describe_existing_table() {
+	mut db := new_database()
+	seed_one(mut db)
+	out := exec(mut db, 'TABLE.DESCRIBE users/')
+	assert out.len == 0
+}
+
+fn test_query_no_matches_returns_columns() {
+	mut db := new_database()
+	seed_one(mut db)
+	out := exec(mut db, 'DATA.QUERY ALL FROM users WHERE age /i64/ > 1000/')
+	assert out[0].columns.len == 5
+	assert out[0].rows.len == 0
+}
+
+fn test_float_and_bool_comparisons() {
+	mut db := new_database()
+	seed_three(mut db)
+	out := exec(mut db, 'DATA.QUERY name FROM users WHERE score /f64/ > 4.0 AND active /bool/ != false/')
+	assert out[0].rows.len == 1
+	assert out[0].rows[0][0].string_value == 'Cy'
+}
+
+fn test_multiple_query_outcomes_in_order() {
+	mut db := new_database()
+	seed_one(mut db)
+	out := exec(mut db, prog([
+		'DATA.QUERY name FROM users/',
+		'DATA.QUERY age FROM users/',
+	]))
+	assert out.len == 2
+	assert out[0].columns[0] == 'name'
+	assert out[1].columns[0] == 'age'
+}
+
+fn test_validation_failure_leaves_db_untouched() {
+	mut db := new_database()
+	seed_one(mut db)
+	input := prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 2/',
+		'\tname /str/ = "Bo"/',
+		'\tage /i64/ = 17/',
+		'\tactive /bool/ = false/',
+		'\tscore /f64/ = 1.5/',
+		'DATA/',
+		'DATA.QUERY nickname FROM users/',
+	])
+	assert exec_err(mut db, input).contains('unknown column')
+	out := exec(mut db, 'DATA.QUERY ALL FROM users/')
+	assert out[0].rows.len == 1
+}
+
+fn test_unknown_table_rejected() {
+	mut db := new_database()
+	assert exec_err(mut db, 'DATA.QUERY ALL FROM ghosts/').contains('unknown table')
+}
+
+fn test_string_ordering_rejected() {
+	mut db := new_database()
+	seed_one(mut db)
+	input := 'DATA.QUERY ALL FROM users WHERE name /str/ > "Ada"/'
+	assert exec_err(mut db, input).contains('invalid operator')
+}
+
+fn test_tx_commit_persists() {
+	mut db := new_database()
+	seed_one(mut db)
+	input := prog([
+		'TX.BEGIN/',
+		'\tDATA.INSERT INTO users/',
+		'\t\tid /i64/ = 2/',
+		'\t\tname /str/ = "Bo"/',
+		'\t\tage /i64/ = 17/',
+		'\t\tactive /bool/ = false/',
+		'\t\tscore /f64/ = 1.5/',
+		'\tDATA/',
+		'\tTX.COMMIT/',
+		'TX/',
+	])
+	_ = exec(mut db, input)
+	out := exec(mut db, 'DATA.QUERY name FROM users/')
+	assert out[0].rows.len == 2
+}
+
+fn test_tx_rollback_discards() {
+	mut db := new_database()
+	seed_one(mut db)
+	input := prog([
+		'TX.BEGIN/',
+		'\tDATA.INSERT INTO users/',
+		'\t\tid /i64/ = 2/',
+		'\t\tname /str/ = "Bo"/',
+		'\t\tage /i64/ = 17/',
+		'\t\tactive /bool/ = false/',
+		'\t\tscore /f64/ = 1.5/',
+		'\tDATA/',
+		'\tDATA.DELETE FROM users WHERE id /i64/ == 1/',
+		'\tTX.ROLLBACK/',
+		'TX/',
+	])
+	_ = exec(mut db, input)
+	out := exec(mut db, 'DATA.QUERY name FROM users/')
+	assert out[0].rows.len == 1
+	assert out[0].rows[0][0].string_value == 'Ada'
+}
+
+fn test_drop_and_recreate_same_program() {
+	mut db := new_database()
+	seed_one(mut db)
+	input := prog([
+		'TABLE.DROP users CONFIRM/',
+		'TABLE.CREATE users/',
+		'\tid /i64//',
+		'TABLE/',
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 7/',
+		'DATA/',
+		'DATA.QUERY ALL FROM users/',
+	])
+	out := exec(mut db, input)
+	assert out[0].columns.len == 1
+	assert out[0].rows.len == 1
+	assert out[0].rows[0][0].int_value == 7
+}
+
+fn test_create_existing_table_rejected() {
+	mut db := new_database()
+	seed_one(mut db)
+	input := prog(['TABLE.CREATE users/', '\tid /i64//', 'TABLE/'])
+	assert exec_err(mut db, input).contains('already exists')
+}
