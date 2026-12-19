@@ -1,3 +1,155 @@
-// Data validation, constraint checking and input verification.
-// This module is a scaffold placeholder.
 module validation
+
+import vql
+
+fn type_name(t vql.ValType) string {
+	mut name := ''
+	match t {
+		.int { name = 'i64' }
+		.string { name = 'str' }
+		.bool { name = 'bool' }
+		.float { name = 'f64' }
+	}
+	return name
+}
+
+fn op_symbol(op vql.CmpOp) string {
+	mut sym := ''
+	match op {
+		.eq { sym = '==' }
+		.ne { sym = '!=' }
+		.lt { sym = '<' }
+		.gt { sym = '>' }
+		.le { sym = '<=' }
+		.ge { sym = '>=' }
+	}
+	return sym
+}
+
+fn find_column(schema []vql.ColumnDef, name string) ?vql.ColumnDef {
+	for col in schema {
+		if col.name == name {
+			return col
+		}
+	}
+	return none
+}
+
+fn require_table(catalog map[string][]vql.ColumnDef, table string) ![]vql.ColumnDef {
+	cols := catalog[table] or {
+		return error('unknown table ${table}')
+	}
+	return cols
+}
+
+fn validate_assignments(assignments []vql.TypedAssign, schema []vql.ColumnDef, table string) ! {
+	for assign in assignments {
+		col := find_column(schema, assign.column) or {
+			return error('unknown column ${assign.column} in table ${table}')
+		}
+		if assign.typ != col.typ {
+			return error('type mismatch for column ${col.name} in table ${table}: expected ${type_name(col.typ)}, found ${type_name(assign.typ)}')
+		}
+	}
+}
+
+fn validate_comparison(cmp vql.Comparison, schema []vql.ColumnDef, table string) ! {
+	col := find_column(schema, cmp.column) or {
+		return error('unknown column ${cmp.column} in table ${table}')
+	}
+	if cmp.typ != col.typ {
+		return error('type mismatch for column ${col.name} in table ${table}: expected ${type_name(col.typ)}, found ${type_name(cmp.typ)}')
+	}
+	is_ordered_type := col.typ == vql.ValType.int || col.typ == vql.ValType.float
+	if !is_ordered_type && cmp.op != vql.CmpOp.eq && cmp.op != vql.CmpOp.ne {
+		return error('invalid operator ${op_symbol(cmp.op)} for ${type_name(col.typ)} column ${col.name} in table ${table}')
+	}
+}
+
+fn validate_condition(cond vql.Condition, schema []vql.ColumnDef, table string) ! {
+	for node in cond.nodes {
+		if node is vql.Comparison {
+			validate_comparison(node, schema, table)!
+		} else if node is vql.GroupCondition {
+			validate_condition(node.cond, schema, table)!
+		}
+	}
+}
+
+fn validate_statement(stmt vql.Statement, mut catalog map[string][]vql.ColumnDef) ! {
+	if stmt is vql.CreateTable {
+		if stmt.table in catalog {
+			return error('table ${stmt.table} already exists')
+		}
+		catalog[stmt.table] = stmt.columns
+		return
+	}
+	if stmt is vql.Insert {
+		schema := require_table(catalog, stmt.table)!
+		validate_assignments(stmt.assignments, schema, stmt.table)!
+		mut assigned := []string{}
+		for assign in stmt.assignments {
+			assigned << assign.column
+		}
+		for col in schema {
+			if col.name !in assigned {
+				return error('missing assignment for column ${col.name} in table ${stmt.table}')
+			}
+		}
+		return
+	}
+	if stmt is vql.Query {
+		schema := require_table(catalog, stmt.table)!
+		if !stmt.all {
+			for col_name in stmt.columns {
+				find_column(schema, col_name) or {
+					return error('unknown column ${col_name} in table ${stmt.table}')
+				}
+			}
+		}
+		cond := stmt.cond or { return }
+		validate_condition(cond, schema, stmt.table)!
+		return
+	}
+	if stmt is vql.Update {
+		schema := require_table(catalog, stmt.table)!
+		validate_assignments(stmt.assignments, schema, stmt.table)!
+		validate_condition(stmt.cond, schema, stmt.table)!
+		return
+	}
+	if stmt is vql.Delete {
+		schema := require_table(catalog, stmt.table)!
+		validate_condition(stmt.cond, schema, stmt.table)!
+		return
+	}
+	if stmt is vql.Describe {
+		require_table(catalog, stmt.table)!
+		return
+	}
+	if stmt is vql.DropTable {
+		require_table(catalog, stmt.table)!
+		catalog.delete(stmt.table)
+		return
+	}
+	if stmt is vql.TxBlock {
+		for inner in stmt.statements {
+			validate_statement(inner, mut catalog)!
+		}
+		return
+	}
+}
+
+// Validates a parsed program against a table catalog.
+// Unknown tables and columns, type mismatches against the schema,
+// invalid operators for a column type, and incomplete inserts are validation errors.
+// Duplicate assignments and columns are parse errors and are not rechecked here.
+// Create and drop statements update the working catalog in program order.
+pub fn validate(program vql.Program, catalog map[string][]vql.ColumnDef) ! {
+	mut working := map[string][]vql.ColumnDef{}
+	for name, cols in catalog {
+		working[name] = cols
+	}
+	for stmt in program.statements {
+		validate_statement(stmt, mut working)!
+	}
+}

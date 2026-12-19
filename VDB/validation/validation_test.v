@@ -1,0 +1,188 @@
+module validation
+
+import vql
+
+fn users_catalog() map[string][]vql.ColumnDef {
+	return {
+		'users': [
+			vql.ColumnDef{
+				name: 'id'
+				typ:  vql.ValType.int
+			},
+			vql.ColumnDef{
+				name: 'name'
+				typ:  vql.ValType.string
+			},
+			vql.ColumnDef{
+				name: 'age'
+				typ:  vql.ValType.int
+			},
+			vql.ColumnDef{
+				name: 'active'
+				typ:  vql.ValType.bool
+			},
+			vql.ColumnDef{
+				name: 'score'
+				typ:  vql.ValType.float
+			},
+		]
+	}
+}
+
+fn must_validate(input string, catalog map[string][]vql.ColumnDef) {
+	p := vql.parse(input) or { panic(err.msg()) }
+	validate(p, catalog) or { panic(err.msg()) }
+}
+
+fn validate_err(input string, catalog map[string][]vql.ColumnDef) string {
+	p := vql.parse(input) or { panic(err.msg()) }
+	validate(p, catalog) or { return err.msg() }
+	return ''
+}
+
+fn prog(lines []string) string {
+	return lines.join('\n')
+}
+
+fn test_valid_program_passes() {
+	input := prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'\tname /str/ = "Ada"/',
+		'\tage /i64/ = 36/',
+		'\tactive /bool/ = true/',
+		'\tscore /f64/ = 3.5/',
+		'DATA/',
+		'DATA.QUERY name, age FROM users WHERE age /i64/ >= 18 AND active /bool/ == true/',
+		'DATA.UPDATE users SET age /i64/ = 37 WHERE id /i64/ == 1/',
+		'DATA.DELETE FROM users WHERE id /i64/ == 1/',
+		'TABLE.DESCRIBE users/',
+	])
+	must_validate(input, users_catalog())
+}
+
+fn test_unknown_table_rejected() {
+	assert validate_err('DATA.QUERY ALL FROM ghosts/', users_catalog()).contains('unknown table ghosts')
+	assert validate_err('TABLE.DESCRIBE ghosts/', users_catalog()).contains('unknown table ghosts')
+}
+
+fn test_unknown_column_in_select_rejected() {
+	assert validate_err('DATA.QUERY nickname FROM users/', users_catalog()).contains('unknown column nickname')
+}
+
+fn test_unknown_column_in_where_rejected() {
+	input := 'DATA.QUERY ALL FROM users WHERE nickname /str/ == "Ada"/'
+	assert validate_err(input, users_catalog()).contains('unknown column nickname')
+}
+
+fn test_unknown_column_in_insert_rejected() {
+	input := prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'\tname /str/ = "Ada"/',
+		'\tage /i64/ = 36/',
+		'\tactive /bool/ = true/',
+		'\tscore /f64/ = 3.5/',
+		'\tnickname /str/ = "ada"/',
+		'DATA/',
+	])
+	assert validate_err(input, users_catalog()).contains('unknown column nickname')
+}
+
+fn test_insert_type_mismatch_rejected() {
+	input := prog([
+		'DATA.INSERT INTO users/',
+		'\tid /str/ = "one"/',
+		'\tname /str/ = "Ada"/',
+		'\tage /i64/ = 36/',
+		'\tactive /bool/ = true/',
+		'\tscore /f64/ = 3.5/',
+		'DATA/',
+	])
+	assert validate_err(input, users_catalog()).contains('type mismatch')
+}
+
+fn test_where_type_mismatch_rejected() {
+	input := 'DATA.QUERY ALL FROM users WHERE id /str/ == "one"/'
+	assert validate_err(input, users_catalog()).contains('type mismatch')
+}
+
+fn test_update_type_mismatch_rejected() {
+	input := 'DATA.UPDATE users SET age /str/ = "old" WHERE id /i64/ == 1/'
+	assert validate_err(input, users_catalog()).contains('type mismatch')
+}
+
+fn test_bool_ordering_operator_rejected() {
+	input := 'DATA.QUERY ALL FROM users WHERE active /bool/ > true/'
+	assert validate_err(input, users_catalog()).contains('invalid operator')
+}
+
+fn test_string_ordering_operator_rejected() {
+	input := 'DATA.QUERY ALL FROM users WHERE name /str/ > "Bo"/'
+	assert validate_err(input, users_catalog()).contains('invalid operator')
+}
+
+fn test_string_and_bool_equality_allowed() {
+	must_validate('DATA.QUERY ALL FROM users WHERE name /str/ == "Ada" AND active /bool/ != false/', users_catalog())
+}
+
+fn test_numeric_ordering_allowed() {
+	must_validate('DATA.QUERY ALL FROM users WHERE score /f64/ <= 9.5 AND age /i64/ < 99/', users_catalog())
+}
+
+fn test_insert_missing_column_rejected() {
+	input := prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'\tname /str/ = "Ada"/',
+		'DATA/',
+	])
+	assert validate_err(input, users_catalog()).contains('missing assignment')
+}
+
+fn test_create_then_insert_in_same_program() {
+	input := prog([
+		'TABLE.CREATE pets/',
+		'\tid /i64//',
+		'\tname /str//',
+		'TABLE/',
+		'DATA.INSERT INTO pets/',
+		'\tid /i64/ = 1/',
+		'\tname /str/ = "Rex"/',
+		'DATA/',
+	])
+	must_validate(input, map[string][]vql.ColumnDef{})
+}
+
+fn test_create_existing_table_rejected() {
+	input := prog(['TABLE.CREATE users/', '\tid /i64//', 'TABLE/'])
+	assert validate_err(input, users_catalog()).contains('already exists')
+}
+
+fn test_drop_then_use_rejected() {
+	input := prog([
+		'TABLE.DROP users CONFIRM/',
+		'DATA.QUERY ALL FROM users/',
+	])
+	assert validate_err(input, users_catalog()).contains('unknown table users')
+}
+
+fn test_bracketed_condition_validates() {
+	input := 'DATA.QUERY ALL FROM users WHERE (age /i64/ >= 18 AND active /bool/ == true) OR id /i64/ == 1/'
+	must_validate(input, users_catalog())
+}
+
+fn test_invalid_operator_inside_group_rejected() {
+	input := 'DATA.QUERY ALL FROM users WHERE (active /bool/ > true) OR id /i64/ == 1/'
+	assert validate_err(input, users_catalog()).contains('invalid operator')
+}
+
+fn test_unknown_table_inside_tx_rejected() {
+	input := prog([
+		'TX.BEGIN/',
+		'\tDATA.QUERY ALL FROM ghosts/',
+		'\tTX.COMMIT/',
+		'TX/',
+	])
+	assert validate_err(input, users_catalog()).contains('unknown table ghosts')
+}

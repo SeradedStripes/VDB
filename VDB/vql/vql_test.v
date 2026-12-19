@@ -1,0 +1,480 @@
+module vql
+
+fn prog(lines []string) string {
+	return lines.join('\n')
+}
+
+fn must_parse(input string) Program {
+	return parse(input) or { panic(err.msg()) }
+}
+
+fn parse_err(input string) string {
+	parse(input) or { return err.msg() }
+	return ''
+}
+
+fn as_create(s Statement) CreateTable {
+	if s is CreateTable {
+		return s
+	}
+	panic('statement is not CreateTable')
+}
+
+fn as_insert(s Statement) Insert {
+	if s is Insert {
+		return s
+	}
+	panic('statement is not Insert')
+}
+
+fn as_query(s Statement) Query {
+	if s is Query {
+		return s
+	}
+	panic('statement is not Query')
+}
+
+fn as_update(s Statement) Update {
+	if s is Update {
+		return s
+	}
+	panic('statement is not Update')
+}
+
+fn as_delete(s Statement) Delete {
+	if s is Delete {
+		return s
+	}
+	panic('statement is not Delete')
+}
+
+fn as_comparison(n CondNode) Comparison {
+	if n is Comparison {
+		return n
+	}
+	panic('node is not Comparison')
+}
+
+fn as_group(n CondNode) GroupCondition {
+	if n is GroupCondition {
+		return n
+	}
+	panic('node is not GroupCondition')
+}
+
+fn as_tx(s Statement) TxBlock {
+	if s is TxBlock {
+		return s
+	}
+	panic('statement is not TxBlock')
+}
+
+fn full_program() string {
+	return prog([
+		'TABLE.CREATE users/',
+		'\tid /i64//',
+		'\tname /str//',
+		'\tage /i64//',
+		'\tactive /bool//',
+		'\tscore /f64//',
+		'TABLE/',
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'\tname /str/ = "Ada"/',
+		'\tage /i64/ = 36/',
+		'\tactive /bool/ = true/',
+		'\tscore /f64/ = 3.5/',
+		'DATA/',
+		'DATA.QUERY name, age FROM users WHERE age /i64/ >= 18 AND active /bool/ == true/',
+		'DATA.QUERY ALL FROM users WHERE id /i64/ == 1/',
+		'DATA.UPDATE users SET age /i64/ = 37 WHERE id /i64/ == 1/',
+		'DATA.DELETE FROM users WHERE id /i64/ == 1/',
+		'TABLE.DESCRIBE users/',
+		'TX.BEGIN/',
+		'\tDATA.INSERT INTO users/',
+		'\t\tid /i64/ = 2/',
+		'\t\tname /str/ = "Bo"/',
+		'\t\tage /i64/ = 28/',
+		'\t\tactive /bool/ = false/',
+		'\t\tscore /f64/ = 1.5/',
+		'\tDATA/',
+		'\tTX.COMMIT/',
+		'TX/',
+		'TABLE.DROP users CONFIRM/',
+	])
+}
+
+fn test_full_program_parses() {
+	p := must_parse(full_program())
+	assert p.statements.len == 9
+	create := as_create(p.statements[0])
+	assert create.table == 'users'
+	assert create.columns.len == 5
+	assert create.columns[0].name == 'id'
+	assert create.columns[0].typ == ValType.int
+	assert create.columns[1].typ == ValType.string
+	assert create.columns[3].typ == ValType.bool
+	assert create.columns[4].typ == ValType.float
+	insert := as_insert(p.statements[1])
+	assert insert.table == 'users'
+	assert insert.assignments.len == 5
+	assert insert.assignments[0].value.int_value == 1
+	assert insert.assignments[1].value.string_value == 'Ada'
+	assert insert.assignments[1].typ == ValType.string
+	assert insert.assignments[3].value.bool_value == true
+	assert insert.assignments[4].value.float_value == 3.5
+	query := as_query(p.statements[2])
+	assert query.all == false
+	assert query.columns.len == 2
+	assert query.columns[0] == 'name'
+	assert query.columns[1] == 'age'
+	cond := query.cond or { panic('query condition missing') }
+	assert cond.nodes.len == 2
+	assert cond.joins.len == 1
+	assert cond.joins[0] == LogicOp.and_op
+	assert as_comparison(cond.nodes[0]).column == 'age'
+	assert as_comparison(cond.nodes[0]).op == CmpOp.ge
+	assert as_comparison(cond.nodes[0]).value.int_value == 18
+	assert as_comparison(cond.nodes[1]).column == 'active'
+	assert as_comparison(cond.nodes[1]).op == CmpOp.eq
+	assert as_comparison(cond.nodes[1]).value.bool_value == true
+	query_all := as_query(p.statements[3])
+	assert query_all.all == true
+	assert query_all.columns.len == 0
+	update := as_update(p.statements[4])
+	assert update.table == 'users'
+	assert update.assignments.len == 1
+	assert update.assignments[0].column == 'age'
+	assert update.assignments[0].value.int_value == 37
+	assert update.cond.nodes.len == 1
+	delete := as_delete(p.statements[5])
+	assert delete.table == 'users'
+	assert as_comparison(delete.cond.nodes[0]).column == 'id'
+	if p.statements[6] is Describe {
+		assert (p.statements[6] as Describe).table == 'users'
+	} else {
+		assert false
+	}
+	tx := as_tx(p.statements[7])
+	assert tx.outcome == TxOutcome.commit
+	assert tx.statements.len == 1
+	inner := as_insert(tx.statements[0])
+	assert inner.assignments.len == 5
+	assert inner.assignments[1].value.string_value == 'Bo'
+	if p.statements[8] is DropTable {
+		assert (p.statements[8] as DropTable).table == 'users'
+	} else {
+		assert false
+	}
+}
+
+fn test_comments_and_semicolon_in_string() {
+	input := prog([
+		'; a leading comment',
+		'DATA.INSERT INTO users/',
+		'\tname /str/ = "a;b"/ ; trailing comment',
+		'DATA/',
+	])
+	p := must_parse(input)
+	insert := as_insert(p.statements[0])
+	assert insert.assignments[0].value.string_value == 'a;b'
+}
+
+fn test_rollback_outcome() {
+	input := prog([
+		'TX.BEGIN/',
+		'\tDATA.DELETE FROM users WHERE id /i64/ == 1/',
+		'\tTX.ROLLBACK/',
+		'TX/',
+	])
+	p := must_parse(input)
+	tx := as_tx(p.statements[0])
+	assert tx.outcome == TxOutcome.rollback
+	assert tx.statements.len == 1
+}
+
+fn test_query_without_where_parses() {
+	p := must_parse('DATA.QUERY ALL FROM users/')
+	q := as_query(p.statements[0])
+	assert q.all == true
+	assert q.cond == none
+}
+
+fn test_lexer_string_escapes() {
+	input := 'DATA.QUERY ALL FROM users WHERE name /str/ == "a\\nb\\t\\"q\\"\\\\"/'
+	tokens := tokenize(input) or { panic(err.msg()) }
+	mut found := false
+	for tok in tokens {
+		if tok.kind == .string_lit {
+			found = true
+			assert tok.string_value == 'a\nb\t"q"\\'
+		}
+	}
+	assert found
+}
+
+fn test_negative_numbers() {
+	input := prog([
+		'DATA.INSERT INTO t/',
+		'\ta /i64/ = -5/',
+		'\tb /f64/ = -1.25/',
+		'DATA/',
+	])
+	p := must_parse(input)
+	insert := as_insert(p.statements[0])
+	assert insert.assignments[0].value.int_value == -5
+	assert insert.assignments[1].value.float_value == -1.25
+}
+
+fn test_i64_minimum() {
+	input := prog([
+		'DATA.INSERT INTO t/',
+		'\ta /i64/ = -9223372036854775808/',
+		'DATA/',
+	])
+	p := must_parse(input)
+	insert := as_insert(p.statements[0])
+	assert insert.assignments[0].value.int_value == -9223372036854775807 - 1
+}
+
+fn test_empty_program_rejected() {
+	assert parse_err('').contains('empty program')
+	assert parse_err('; only a comment\n').contains('empty program')
+}
+
+fn test_lowercase_namespace_rejected() {
+	input := prog(['table.DESCRIBE users/'])
+	assert parse_err(input).contains('unknown namespace')
+}
+
+fn test_missing_terminator_rejected() {
+	assert parse_err('TABLE.DESCRIBE users').contains('expected')
+}
+
+fn test_delete_requires_where() {
+	assert parse_err('DATA.DELETE FROM users/').contains('requires a WHERE')
+}
+
+fn test_update_requires_where() {
+	assert parse_err('DATA.UPDATE users SET age /i64/ = 37/').contains('requires a WHERE')
+}
+
+fn test_drop_requires_confirm() {
+	assert parse_err('TABLE.DROP users/').contains('CONFIRM')
+}
+
+fn test_insert_duplicate_column_rejected() {
+	input := prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'\tid /i64/ = 2/',
+		'DATA/',
+	])
+	assert parse_err(input).contains('duplicate assignment')
+}
+
+fn test_create_duplicate_column_rejected() {
+	input := prog([
+		'TABLE.CREATE users/',
+		'\tid /i64//',
+		'\tid /i64//',
+		'TABLE/',
+	])
+	assert parse_err(input).contains('duplicate column')
+}
+
+fn test_create_requires_column() {
+	input := prog(['TABLE.CREATE users/', 'TABLE/'])
+	assert parse_err(input).contains('at least one column')
+}
+
+fn test_type_literal_mismatch_rejected() {
+	input := prog([
+		'DATA.INSERT INTO users/',
+		'\tid /str/ = 1/',
+		'DATA/',
+	])
+	assert parse_err(input).contains('expected a string literal')
+}
+
+fn test_float_requires_decimal_rejected() {
+	input := prog([
+		'DATA.INSERT INTO users/',
+		'\tscore /f64/ = 3/',
+		'DATA/',
+	])
+	assert parse_err(input).contains('f64 float literal')
+}
+
+fn test_int_overflow_rejected() {
+	input := prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 9999999999999999999999/',
+		'DATA/',
+	])
+	assert parse_err(input).contains('out of i64 range')
+}
+
+fn test_space_indentation_rejected() {
+	assert parse_err(' TABLE.DESCRIBE users/').contains('tabs')
+}
+
+fn test_unterminated_block_rejected() {
+	input := prog(['TABLE.CREATE users/', '\tid /i64//'])
+	assert parse_err(input).contains('unterminated TABLE.CREATE')
+}
+
+fn test_tx_without_outcome_rejected() {
+	input := prog([
+		'TX.BEGIN/',
+		'\tDATA.QUERY ALL FROM users/',
+		'TX/',
+	])
+	assert parse_err(input).contains('without TX.COMMIT')
+}
+
+fn test_nested_tx_rejected() {
+	input := prog([
+		'TX.BEGIN/',
+		'\tTX.BEGIN/',
+		'\tTX.COMMIT/',
+		'TX/',
+	])
+	assert parse_err(input).contains('nested TX')
+}
+
+fn test_reserved_namespace_rejected() {
+	assert parse_err('INDEX.CREATE users/').contains('reserved')
+	assert parse_err('STORAGE.OPEN users/').contains('reserved')
+}
+
+fn test_wrong_block_indent_rejected() {
+	input := prog(['TABLE.CREATE users/', '\t\tid /i64//', 'TABLE/'])
+	assert parse_err(input).contains('exactly one tab')
+}
+
+fn test_two_instructions_one_line_rejected() {
+	input := 'TABLE.DESCRIBE users/ TABLE.DESCRIBE users/'
+	assert parse_err(input).contains('after terminator')
+}
+
+fn test_parenthesis_rejected() {
+	assert parse_err('DATA.QUERY (name) FROM users/').contains('lowercase identifier')
+}
+
+fn test_single_quoted_string_rejected() {
+	input := prog([
+		'DATA.INSERT INTO users/',
+		"\tname /str/ = 'Ada'/",
+		'DATA/',
+	])
+	assert parse_err(input).contains('unexpected character')
+}
+
+fn test_tx_outcome_outside_block_rejected() {
+	assert parse_err('TX.COMMIT/').contains('only allowed inside a TX block')
+}
+
+fn test_unknown_opcode_rejected() {
+	assert parse_err('DATA.FROB users/').contains('unknown DATA opcode')
+}
+
+fn test_assignment_equals_in_where_rejected() {
+	input := 'DATA.QUERY ALL FROM users WHERE id /i64/ = 1/'
+	assert parse_err(input).contains('comparison operator')
+}
+
+fn test_unknown_type_rejected() {
+	input := prog(['TABLE.CREATE users/', '\tid /i32//', 'TABLE/'])
+	assert parse_err(input).contains('unknown type')
+}
+
+fn test_uppercase_bool_literal_rejected() {
+	input := prog([
+		'DATA.INSERT INTO users/',
+		'\tactive /bool/ = TRUE/',
+		'DATA/',
+	])
+	assert parse_err(input).contains('bool literal')
+}
+
+fn test_bracketed_and_then_or_parses() {
+	input := 'DATA.QUERY ALL FROM users WHERE (age /i64/ >= 18 AND active /bool/ == true) OR id /i64/ == 1/'
+	p := must_parse(input)
+	q := as_query(p.statements[0])
+	cond := q.cond or { panic('query condition missing') }
+	assert cond.nodes.len == 2
+	assert cond.joins.len == 1
+	assert cond.joins[0] == LogicOp.or_op
+	group := as_group(cond.nodes[0])
+	assert group.cond.nodes.len == 2
+	assert group.cond.joins[0] == LogicOp.and_op
+	assert as_comparison(group.cond.nodes[0]).column == 'age'
+	assert as_comparison(cond.nodes[1]).column == 'id'
+}
+
+fn test_bracketed_and_or_parses() {
+	input := 'DATA.QUERY ALL FROM users WHERE age /i64/ >= 18 AND (id /i64/ == 1 OR name /str/ == "Bo")/'
+	p := must_parse(input)
+	q := as_query(p.statements[0])
+	cond := q.cond or { panic('query condition missing') }
+	assert cond.nodes.len == 2
+	assert cond.joins[0] == LogicOp.and_op
+	group := as_group(cond.nodes[1])
+	assert group.cond.nodes.len == 2
+	assert group.cond.joins[0] == LogicOp.or_op
+}
+
+fn test_mixed_and_or_without_brackets_rejected() {
+	input := 'DATA.QUERY ALL FROM users WHERE age /i64/ >= 18 AND active /bool/ == true OR id /i64/ == 1/'
+	assert parse_err(input).contains('brackets')
+}
+
+fn test_pure_or_chain_parses() {
+	input := 'DATA.QUERY ALL FROM users WHERE id /i64/ == 1 OR id /i64/ == 2 OR id /i64/ == 3/'
+	p := must_parse(input)
+	q := as_query(p.statements[0])
+	cond := q.cond or { panic('query condition missing') }
+	assert cond.nodes.len == 3
+	assert cond.joins.len == 2
+	assert cond.joins[0] == LogicOp.or_op
+	assert cond.joins[1] == LogicOp.or_op
+}
+
+fn test_empty_condition_group_rejected() {
+	input := 'DATA.QUERY ALL FROM users WHERE ()/'
+	assert parse_err(input).contains('empty condition group')
+}
+
+fn test_unclosed_condition_group_rejected() {
+	input := 'DATA.QUERY ALL FROM users WHERE (age /i64/ >= 18/'
+	assert parse_err(input).contains('close condition group')
+}
+
+fn test_float_overflow_rejected() {
+	line := '\tscore /f64/ = ' + '9'.repeat(400) + '.0/'
+	input := prog(['DATA.INSERT INTO users/', line, 'DATA/'])
+	assert parse_err(input).contains('out of f64 range')
+}
+
+fn test_empty_string_allowed() {
+	input := prog([
+		'DATA.INSERT INTO users/',
+		'\tname /str/ = ""/',
+		'DATA/',
+	])
+	p := must_parse(input)
+	insert := as_insert(p.statements[0])
+	assert insert.assignments[0].value.string_value == ''
+}
+
+fn test_unicode_string_allowed() {
+	input := prog([
+		'DATA.INSERT INTO users/',
+		'\tname /str/ = "héllo 🌍"/',
+		'DATA/',
+	])
+	p := must_parse(input)
+	insert := as_insert(p.statements[0])
+	assert insert.assignments[0].value.string_value == 'héllo 🌍'
+}

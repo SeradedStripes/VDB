@@ -1,0 +1,320 @@
+# VQL Syntax
+
+VQL is an assembly-inspired, instruction-based query language.
+Every instruction is explicit about its namespace, its operation, and its operands.
+The grammar prioritises strict validation over convenience.
+An ambiguous or unsafe operation should fail to parse rather than execute by guesswork.
+This document is the Milestone 1 grammar.
+The parser in this module implements exactly what is written here.
+
+## Programs
+
+A program is a sequence of one or more instructions.
+An empty program is invalid.
+Blank lines are ignored.
+Comment-only lines are ignored.
+Top-level instructions must start at column zero with no indentation.
+Every instruction line ends with a mandatory `/` terminator.
+The terminator slash is always separate, even when the preceding token already ends with a slash.
+Two instructions on one physical line are invalid.
+One instruction split across two physical lines is invalid.
+
+## Comments
+
+A semicolon starts a comment, in assembly style.
+Everything from the semicolon to the end of the line is ignored.
+A comment may occupy its own line or trail an instruction after its terminator.
+A semicolon inside a string literal is string content, not a comment starter.
+
+```text
+; fetch every user
+DATA.QUERY ALL FROM users/ ; trailing comment
+```
+
+## Case and identifiers
+
+Namespaces are uppercase.
+Opcodes are uppercase.
+Clause keywords are uppercase.
+The uppercase words are `ALL`, `AND`, `OR`, `FROM`, `WHERE`, `SET`, `INTO`, and `CONFIRM`.
+Type names are lowercase.
+Bool literals are lowercase `true` and `false`.
+Table and column identifiers are lowercase.
+An identifier must match `[a-z][a-z0-9_]*`.
+Any case violation is a parse error.
+Reserved uppercase words cannot be used as identifiers because they fail the identifier pattern.
+
+## Namespaces
+
+The recognised namespaces are `TABLE`, `DATA`, `INDEX`, `TX`, and `STORAGE`.
+An instruction has the form `NAMESPACE.OPCODE`.
+`INDEX` and `STORAGE` instructions are reserved for later milestones.
+A Milestone 1 parser must reject `INDEX` and `STORAGE` instructions with an explicit reserved-namespace error.
+An opcode that does not belong to its namespace is a parse error.
+
+## Types and literals
+
+A column type is one of `i64`, `str`, `bool`, or `f64`.
+An integer literal is an optional `-` followed by digits.
+A float literal is an optional `-`, digits, a decimal point, and digits.
+A float literal must contain a decimal point with digits on both sides.
+A string literal is double-quoted text on one physical line.
+The only string escapes are `\n`, `\t`, `\"`, and `\\`.
+Single-quoted strings are invalid.
+A bool literal is `true` or `false`.
+An integer literal outside the `i64` range is rejected as a parse error.
+A float literal outside the `f64` range is rejected as a parse error.
+An empty string literal is allowed.
+Unicode characters inside a string literal are allowed.
+Every typed operand names its type explicitly.
+A literal whose kind does not match the named type is a parse error.
+An integer literal under a `f64` type is a parse error.
+Indentation with spaces is a parse error.
+Block indentation uses tab characters only.
+
+## Typed operands
+
+A typed assignment has the form `name /type/ = literal`.
+A typed comparison has the form `name /type/ operator literal`.
+The slashes around the type name are part of the operand syntax.
+The two slashes around a type name are not statement terminators.
+A statement terminator slash always follows as its own token when the line ends.
+
+## TABLE.CREATE
+
+`TABLE.CREATE` opens a block.
+The header line is `TABLE.CREATE table_name/`.
+Each following line defines one column at one tab of indentation.
+A column line has the form `name /type//`.
+The final slash on a column line is the separate mandatory terminator.
+A block must define at least one column.
+Duplicate column names in one block are a parse error.
+The block closes with a bare `TABLE/` line at zero indentation.
+
+```text
+TABLE.CREATE users/
+	id /i64//
+	name /str//
+	active /bool//
+	score /f64//
+TABLE/
+```
+
+## TABLE.DESCRIBE
+
+`TABLE.DESCRIBE` is a single-line instruction.
+It has the form `TABLE.DESCRIBE table_name/`.
+
+```text
+TABLE.DESCRIBE users/
+```
+
+## TABLE.DROP
+
+`TABLE.DROP` is a single-line instruction.
+It has the form `TABLE.DROP table_name CONFIRM/`.
+The `CONFIRM` operand is mandatory.
+A drop without `CONFIRM` is a parse error.
+
+```text
+TABLE.DROP users CONFIRM/
+```
+
+## DATA.INSERT
+
+`DATA.INSERT` opens a block.
+The header line is `DATA.INSERT INTO table_name/`.
+Each following line assigns one column at one tab of indentation.
+An assignment line has the form `name /type/ = literal/`.
+An assignment whose literal kind differs from its named type is a parse error.
+Assigning the same column twice in one block is a parse error.
+An insert block must contain at least one assignment.
+An insert must assign every column of the table exactly once, in any order.
+Completeness against a concrete table is checked during validation because the parser does not know schemas.
+The block closes with a bare `DATA/` line at zero indentation.
+
+```text
+DATA.INSERT INTO users/
+	id /i64/ = 1/
+	name /str/ = "Ada"/
+	score /f64/ = 3.5/
+DATA/
+```
+
+## DATA.QUERY
+
+`DATA.QUERY` is a single-line instruction.
+It reads either `ALL` or a comma-separated column list.
+The column list is followed by `FROM table_name`.
+An optional `WHERE` clause filters the rows.
+Listing the same column twice is a parse error.
+`ALL` cannot be combined with a column list.
+
+```text
+DATA.QUERY ALL FROM users/
+DATA.QUERY name, age FROM users WHERE age /i64/ >= 18/
+```
+
+## DATA.UPDATE
+
+`DATA.UPDATE` is a single-line instruction.
+It has the form `DATA.UPDATE table_name SET assignments WHERE condition/`.
+Assignments are comma-separated typed assignments without per-assignment terminators.
+The `WHERE` clause is mandatory.
+An update without `WHERE` is a parse error.
+Assigning the same column twice is a parse error.
+
+```text
+DATA.UPDATE users SET age /i64/ = 37, active /bool/ = false WHERE id /i64/ == 1/
+```
+
+## DATA.DELETE
+
+`DATA.DELETE` is a single-line instruction.
+It has the form `DATA.DELETE FROM table_name WHERE condition/`.
+The `WHERE` clause is mandatory.
+A delete without `WHERE` is a parse error.
+
+```text
+DATA.DELETE FROM users WHERE id /i64/ == 1/
+```
+
+## WHERE conditions
+
+A comparison has the form `column /type/ operator literal`.
+The operators are `==`, `!=`, `<`, `>`, `<=`, and `>=`.
+The `=` token is assignment only and is never an equality operator.
+Comparisons and condition groups join with the uppercase keywords `AND` and `OR`.
+Parentheses group comparisons into a single condition element.
+A pure `AND` chain needs no brackets.
+A pure `OR` chain needs no brackets.
+A condition level that mixes `AND` and `OR` without brackets is a parse error.
+Bracketed groups make the intended grouping explicit, as in `(A AND B) OR C` and `A AND (B OR C)` with typed comparisons written in full.
+No precedence rule silently rescues an unbracketed mixed condition.
+An empty bracketed group is a parse error.
+An unclosed bracketed group is a parse error.
+Negation is not part of the Milestone 1 grammar.
+At least one comparison is required after `WHERE`.
+
+## TX blocks
+
+`TX.BEGIN/` opens a transaction block at zero indentation.
+Body instructions are indented by exactly one tab.
+A body may contain only `DATA` instructions in Milestone 1.
+`TABLE` instructions inside a transaction are a parse error in Milestone 1.
+A nested `TX.BEGIN` inside a transaction is a parse error.
+Exactly one outcome line must appear as the last body line.
+The outcome line is `TX.COMMIT/` or `TX.ROLLBACK/` at one tab of indentation.
+No instruction may follow the outcome line inside the block.
+A transaction block must contain at least one `DATA` instruction.
+The block closes with a bare `TX/` line at zero indentation.
+A block closed by `TX/` without an outcome line is a parse error.
+`TX.COMMIT` or `TX.ROLLBACK` outside a transaction block is a parse error.
+A nested `DATA.INSERT` block inside a transaction indents its assignments by two tabs and closes with `DATA/` at one tab.
+
+```text
+TX.BEGIN/
+	DATA.INSERT INTO users/
+		id /i64/ = 2/
+		name /str/ = "Bo"/
+	DATA/
+	TX.COMMIT/
+TX/
+```
+
+## Blocks and indentation
+
+A block opener line ends with `/` at the block indentation level.
+Operand lines sit exactly one tab deeper than their opener.
+A bare namespace closer sits at the opener indentation level.
+An operand line at the wrong indentation is a parse error.
+A block that reaches end of input without its closer is a parse error.
+Blank and comment-only lines do not affect block structure.
+
+## Validation stage
+
+Parsing alone does not know any table schemas.
+After parsing, a program is validated against a catalog of known tables.
+The `validation` module performs this stage and fails on the first problem found.
+Referencing a table that is not in the catalog is a validation error.
+Referencing a column that is not in the table schema is a validation error.
+A typed operand whose type differs from the schema column type is a validation error.
+An ordering operator (`<`, `>`, `<=`, `>=`) on a `str` or `bool` column is a validation error.
+Ordering operators are valid only on `i64` and `f64` columns.
+Equality operators (`==`, `!=`) are valid on every column type.
+An insert that omits a schema column is a validation error.
+Duplicate assignments and duplicate columns remain parse errors from the parser stage.
+Trailing tokens after an instruction terminator remain parse errors from the parser stage.
+`TABLE.CREATE` adds its table to the working catalog for the rest of the program.
+`TABLE.DROP` removes its table from the working catalog for the rest of the program.
+Creating a table that already exists in the working catalog is a validation error.
+Validation does not execute any instruction.
+
+## Grammar summary
+
+```text
+program        := instruction+
+instruction    := table_create | table_describe | table_drop
+                  | data_insert | data_query | data_update | data_delete
+                  | tx_block
+table_create   := 'TABLE.CREATE' ident '/' column_def+ 'TABLE' '/'
+column_def     := ident '/' type '/' '/'
+table_describe := 'TABLE.DESCRIBE' ident '/'
+table_drop     := 'TABLE.DROP' ident 'CONFIRM' '/'
+data_insert    := 'DATA.INSERT' 'INTO' ident '/' typed_assign_line+ 'DATA' '/'
+typed_assign_line := ident '/' type '/' '=' literal '/'
+data_query     := 'DATA.QUERY' ('ALL' | ident (',' ident)*) 'FROM' ident where_opt '/'
+data_update    := 'DATA.UPDATE' ident 'SET' typed_assign (',' typed_assign)* where '/'
+typed_assign   := ident '/' type '/' '=' literal
+data_delete    := 'DATA.DELETE' 'FROM' ident where '/'
+where_opt      := 'WHERE' condition | empty
+where          := 'WHERE' condition
+condition      := factor (('AND' | 'OR') factor)*
+factor         := comparison | '(' condition ')'
+comparison     := ident '/' type '/' ('==' | '!=' | '<' | '>' | '<=' | '>=') literal
+tx_block       := 'TX.BEGIN' '/' data_instruction+ tx_outcome 'TX' '/'
+tx_outcome     := 'TX.COMMIT' '/' | 'TX.ROLLBACK' '/'
+type           := 'i64' | 'str' | 'bool' | 'f64'
+literal        := int_literal | float_literal | string_literal | bool_literal
+```
+
+## Complete example
+
+```text
+TABLE.CREATE users/
+	id /i64//
+	name /str//
+	age /i64//
+	active /bool//
+	score /f64//
+TABLE/
+
+DATA.INSERT INTO users/
+	id /i64/ = 1/
+	name /str/ = "Ada"/
+	age /i64/ = 36/
+	active /bool/ = true/
+	score /f64/ = 3.5/
+DATA/
+
+DATA.QUERY name, age FROM users WHERE age /i64/ >= 18 AND active /bool/ == true/
+DATA.QUERY ALL FROM users WHERE id /i64/ == 1/
+
+DATA.UPDATE users SET age /i64/ = 37 WHERE id /i64/ == 1/
+DATA.DELETE FROM users WHERE id /i64/ == 1/
+
+TABLE.DESCRIBE users/
+
+TX.BEGIN/
+	DATA.INSERT INTO users/
+		id /i64/ = 2/
+		name /str/ = "Bo"/
+		age /i64/ = 28/
+		active /bool/ = false/
+		score /f64/ = 1.5/
+	DATA/
+	TX.COMMIT/
+TX/
+
+TABLE.DROP users CONFIRM/
+```

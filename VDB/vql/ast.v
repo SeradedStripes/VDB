@@ -1,0 +1,155 @@
+module vql
+
+// The semantic type carried by an AST typed operand.
+pub enum ValType {
+	int
+	string
+	bool
+	float
+}
+
+// A literal value in a typed operand.
+// Only the field matching `typ` carries meaningful data.
+pub struct Literal {
+pub:
+	typ          ValType
+	int_value    i64
+	float_value  f64
+	string_value string
+	bool_value   bool
+}
+
+// One column definition inside a TABLE.CREATE block.
+pub struct ColumnDef {
+pub:
+	name string
+	typ  ValType
+}
+
+// A named assignment with an explicit type and a matching literal.
+pub struct TypedAssign {
+pub:
+	column string
+	typ    ValType
+	value  Literal
+}
+
+// A comparison operator in a WHERE condition.
+pub enum CmpOp {
+	eq
+	ne
+	lt
+	gt
+	le
+	ge
+}
+
+// A connector between two comparisons in a WHERE condition.
+pub enum LogicOp {
+	and_op
+	or_op
+}
+
+// One typed comparison inside a WHERE condition.
+pub struct Comparison {
+pub:
+	column string
+	typ    ValType
+	op     CmpOp
+	value  Literal
+}
+
+// A parenthesized group of comparisons inside a condition.
+pub struct GroupCondition {
+pub:
+	cond Condition
+}
+
+// One element of a condition - a comparison or a parenthesized group.
+pub type CondNode = Comparison | GroupCondition
+
+// A chain of condition elements joined by AND or OR.
+// The parser guarantees joins holds exactly one fewer entry than nodes.
+// A single condition level never mixes AND and OR without parentheses.
+pub struct Condition {
+pub:
+	nodes []CondNode
+	joins []LogicOp
+}
+
+// A TABLE.CREATE instruction.
+pub struct CreateTable {
+pub:
+	table   string
+	columns []ColumnDef
+}
+
+// A DATA.INSERT instruction.
+pub struct Insert {
+pub:
+	table       string
+	assignments []TypedAssign
+}
+
+// A DATA.QUERY instruction.
+// `all` is true when the ALL keyword selected every column.
+pub struct Query {
+pub:
+	table   string
+	columns []string
+	all     bool
+	cond    ?Condition
+}
+
+// A DATA.UPDATE instruction.
+// A condition is always present because the grammar requires WHERE.
+pub struct Update {
+pub:
+	table       string
+	assignments []TypedAssign
+	cond        Condition
+}
+
+// A DATA.DELETE instruction.
+// A condition is always present because the grammar requires WHERE.
+pub struct Delete {
+pub:
+	table string
+	cond  Condition
+}
+
+// A TABLE.DESCRIBE instruction.
+pub struct Describe {
+pub:
+	table string
+}
+
+// A TABLE.DROP instruction.
+// Instances exist only after the parser has consumed the mandatory CONFIRM operand.
+pub struct DropTable {
+pub:
+	table string
+}
+
+// The explicit outcome closing a transaction block body.
+pub enum TxOutcome {
+	commit
+	rollback
+}
+
+// A TX.BEGIN block with exactly one outcome.
+// Body statements are DATA instructions in Milestone 1.
+pub struct TxBlock {
+pub:
+	outcome    TxOutcome
+	statements []Statement
+}
+
+// Any statement the Milestone 1 grammar can produce.
+pub type Statement = CreateTable | Insert | Query | Update | Delete | Describe | DropTable | TxBlock
+
+// A complete parsed program.
+pub struct Program {
+pub:
+	statements []Statement
+}
