@@ -1,0 +1,159 @@
+module vql
+
+import types
+
+fn syntax_type_name(t ValType) string {
+	mut name := ''
+	match t {
+		.int { name = 'i64' }
+		.string { name = 'str' }
+		.bool { name = 'bool' }
+		.float { name = 'f64' }
+	}
+	return name
+}
+
+fn op_symbol(op CmpOp) string {
+	mut sym := ''
+	match op {
+		.eq { sym = '==' }
+		.ne { sym = '!=' }
+		.lt { sym = '<' }
+		.gt { sym = '>' }
+		.le { sym = '<=' }
+		.ge { sym = '>=' }
+	}
+	return sym
+}
+
+fn literal_text(lit Literal) string {
+	mut out := ''
+	match lit.typ {
+		.int { out = '${lit.int_value}' }
+		.string { out = '"${types.escape_string(lit.string_value)}"' }
+		.bool {
+			if lit.bool_value {
+				out = 'true'
+			} else {
+				out = 'false'
+			}
+		}
+		.float { out = types.format_float(lit.float_value) }
+	}
+	return out
+}
+
+fn typed_assign_text(assign TypedAssign) string {
+	return '${assign.column} /${syntax_type_name(assign.typ)}/ = ${literal_text(assign.value)}'
+}
+
+fn comparison_text(cmp Comparison) string {
+	return '${cmp.column} /${syntax_type_name(cmp.typ)}/ ${op_symbol(cmp.op)} ${literal_text(cmp.value)}'
+}
+
+fn node_text(node CondNode) string {
+	if node is Comparison {
+		return comparison_text(node)
+	}
+	if node is GroupCondition {
+		return '(${condition_text(node.cond)})'
+	}
+	return ''
+}
+
+fn condition_text(cond Condition) string {
+	mut out := ''
+	for idx, node in cond.nodes {
+		if idx > 0 {
+			mut join := LogicOp.and_op
+			if idx - 1 < cond.joins.len {
+				join = cond.joins[idx - 1]
+			}
+			if join == LogicOp.and_op {
+				out += ' AND '
+			} else {
+				out += ' OR '
+			}
+		}
+		out += node_text(node)
+	}
+	return out
+}
+
+fn statement_lines(stmt Statement, indent int) []string {
+	prefix := '\t'.repeat(indent)
+	pad := '\t'.repeat(indent + 1)
+	if stmt is CreateTable {
+		mut lines := ['${prefix}TABLE.CREATE ${stmt.table}/']
+		for col in stmt.columns {
+			lines << '${pad}${col.name} /${syntax_type_name(col.typ)}//'
+		}
+		lines << '${prefix}TABLE/'
+		return lines
+	}
+	if stmt is Insert {
+		mut lines := ['${prefix}DATA.INSERT INTO ${stmt.table}/']
+		for assign in stmt.assignments {
+			lines << '${pad}${typed_assign_text(assign)}/'
+		}
+		lines << '${prefix}DATA/'
+		return lines
+	}
+	if stmt is Query {
+		mut cols := 'ALL'
+		if !stmt.all {
+			cols = stmt.columns.join(', ')
+		}
+		mut line := '${prefix}DATA.QUERY ${cols} FROM ${stmt.table}'
+		if cond := stmt.cond {
+			line += ' WHERE ${condition_text(cond)}'
+		}
+		line += '/'
+		return [line]
+	}
+	if stmt is Update {
+		mut assigns := []string{}
+		for assign in stmt.assignments {
+			assigns << typed_assign_text(assign)
+		}
+		return ['${prefix}DATA.UPDATE ${stmt.table} SET ${assigns.join(', ')} WHERE ${condition_text(stmt.cond)}/']
+	}
+	if stmt is Delete {
+		return ['${prefix}DATA.DELETE FROM ${stmt.table} WHERE ${condition_text(stmt.cond)}/']
+	}
+	if stmt is Describe {
+		return ['${prefix}TABLE.DESCRIBE ${stmt.table}/']
+	}
+	if stmt is DropTable {
+		return ['${prefix}TABLE.DROP ${stmt.table} CONFIRM/']
+	}
+	if stmt is TxBlock {
+		mut lines := ['${prefix}TX.BEGIN/']
+		for inner in stmt.statements {
+			lines << statement_lines(inner, indent + 1)
+		}
+		if stmt.outcome == TxOutcome.commit {
+			lines << '${pad}TX.COMMIT/'
+		} else {
+			lines << '${pad}TX.ROLLBACK/'
+		}
+		lines << '${prefix}TX/'
+		return lines
+	}
+	return []
+}
+
+// Serializes one statement to canonical VQL text without a trailing newline.
+// The output parses back to an equal statement for parser-produced ASTs.
+pub fn statement_to_vql(stmt Statement) string {
+	return statement_lines(stmt, 0).join('\n')
+}
+
+// Serializes a program to canonical VQL text without a trailing newline.
+pub fn program_to_vql(program Program) string {
+	mut lines := []string{}
+	for stmt in program.statements {
+		lines << statement_lines(stmt, 0)
+	}
+	return lines.join('\n')
+}

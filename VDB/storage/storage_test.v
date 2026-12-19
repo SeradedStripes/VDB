@@ -1,0 +1,89 @@
+module storage
+
+import os
+import planner
+import vql
+
+fn fresh_dir(name string) string {
+	dir := os.join_path(os.temp_dir(), name)
+	os.rmdir_all(dir) or {}
+	return dir
+}
+
+fn prog(lines []string) string {
+	return lines.join('\n')
+}
+
+fn seeded_db(dir string) planner.Database {
+	mut db := planner.new_database()
+	input := prog([
+		'TABLE.CREATE users/',
+		'\tid /i64//',
+		'\tname /str//',
+		'\tactive /bool//',
+		'\tscore /f64//',
+		'TABLE/',
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'\tname /str/ = "Ada Lovelace"/',
+		'\tactive /bool/ = true/',
+		'\tscore /f64/ = 3.5/',
+		'DATA/',
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 2/',
+		'\tname /str/ = ""/',
+		'\tactive /bool/ = false/',
+		'\tscore /f64/ = 1.0/',
+		'DATA/',
+	])
+	p := vql.parse(input) or { panic(err.msg()) }
+	planner.execute(mut db, p) or { panic(err.msg()) }
+	save(db, dir, 2) or { panic(err.msg()) }
+	return db
+}
+
+fn test_save_load_roundtrip() {
+	dir := fresh_dir('vdb_storage_roundtrip')
+	seeded_db(dir)
+	info := load_with_info(dir) or { panic(err.msg()) }
+	assert info.wal_records_applied == 2
+	assert info.db.tables.len == 1
+	table := info.db.tables['users'] or { panic('users table missing') }
+	assert table.columns.len == 4
+	assert table.rows.len == 2
+	assert table.rows[0][1].string_value == 'Ada Lovelace'
+	assert table.rows[0][3].float_value == 3.5
+	assert table.rows[1][1].string_value == ''
+	assert table.rows[1][2].bool_value == false
+}
+
+fn test_load_missing_snapshot_is_empty() {
+	dir := fresh_dir('vdb_storage_missing')
+	info := load_with_info(dir) or { panic(err.msg()) }
+	assert info.db.tables.len == 0
+	assert info.wal_records_applied == 0
+}
+
+fn load_err(dir string) string {
+	load_with_info(dir) or { return err.msg() }
+	return ''
+}
+
+fn test_truncated_snapshot_rejected() {
+	dir := fresh_dir('vdb_storage_truncated')
+	seeded_db(dir)
+	path := os.join_path(dir, snapshot_filename)
+	data := os.read_bytes(path) or { panic(err.msg()) }
+	os.write_bytes(path, data[..data.len / 2]) or { panic(err.msg()) }
+	assert load_err(dir).contains('corrupt snapshot')
+}
+
+fn test_checksum_mismatch_rejected() {
+	dir := fresh_dir('vdb_storage_checksum')
+	seeded_db(dir)
+	path := os.join_path(dir, snapshot_filename)
+	mut data := os.read_bytes(path) or { panic(err.msg()) }
+	data[data.len - 1] = data[data.len - 1] ^ u8(0xff)
+	os.write_bytes(path, data) or { panic(err.msg()) }
+	assert load_err(dir).contains('checksum')
+}

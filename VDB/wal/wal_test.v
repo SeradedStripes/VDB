@@ -1,0 +1,61 @@
+module wal
+
+import os
+
+fn fresh_dir(name string) string {
+	dir := os.join_path(os.temp_dir(), name)
+	os.rmdir_all(dir) or {}
+	return dir
+}
+
+fn append_raw(dir string, bytes []u8) {
+	mut f := os.open_file(os.join_path(dir, wal_filename), 'a') or { panic(err.msg()) }
+	f.write(bytes) or { panic(err.msg()) }
+	f.flush()
+	f.close()
+}
+
+fn test_append_and_read_records() {
+	dir := fresh_dir('vdb_wal_roundtrip')
+	append(dir, 'TABLE.CREATE users/') or { panic(err.msg()) }
+	append(dir, 'DATA.INSERT INTO users/\n\tid /i64/ = 1/\nDATA/') or { panic(err.msg()) }
+	result := read_records(dir) or { panic(err.msg()) }
+	assert result.payloads.len == 2
+	assert result.payloads[0] == 'TABLE.CREATE users/'
+	assert result.payloads[1] == 'DATA.INSERT INTO users/\n\tid /i64/ = 1/\nDATA/'
+	assert result.valid_bytes == result.total_bytes
+}
+
+fn test_missing_wal_reads_empty() {
+	dir := fresh_dir('vdb_wal_missing')
+	result := read_records(dir) or { panic(err.msg()) }
+	assert result.payloads.len == 0
+	assert result.total_bytes == 0
+}
+
+fn test_torn_tail_stops_at_last_valid_record() {
+	dir := fresh_dir('vdb_wal_torn')
+	append(dir, 'first/') or { panic(err.msg()) }
+	append_raw(dir, [u8(20), u8(0), u8(0)])
+	result := read_records(dir) or { panic(err.msg()) }
+	assert result.payloads.len == 1
+	assert result.payloads[0] == 'first/'
+	assert result.valid_bytes < result.total_bytes
+	truncate(dir, result.valid_bytes) or { panic(err.msg()) }
+	after := read_records(dir) or { panic(err.msg()) }
+	assert after.valid_bytes == after.total_bytes
+	assert after.payloads.len == 1
+}
+
+fn test_checksum_mismatch_stops_replay() {
+	dir := fresh_dir('vdb_wal_checksum')
+	append(dir, 'first/') or { panic(err.msg()) }
+	append(dir, 'second/') or { panic(err.msg()) }
+	path := os.join_path(dir, wal_filename)
+	mut data := os.read_bytes(path) or { panic(err.msg()) }
+	data[data.len - 1] = data[data.len - 1] ^ u8(0xff)
+	os.write_bytes(path, data) or { panic(err.msg()) }
+	result := read_records(dir) or { panic(err.msg()) }
+	assert result.payloads.len == 1
+	assert result.valid_bytes < result.total_bytes
+}

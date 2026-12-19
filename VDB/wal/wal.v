@@ -1,3 +1,123 @@
-// Write ahead logging and durable write tracking.
-// This module is a scaffold placeholder.
 module wal
+
+import os
+
+// The file name of the write-ahead log inside a database directory.
+pub const wal_filename = 'data.wal'
+
+const record_header_len = 12
+
+// The valid record prefix of a WAL file and its total size.
+pub struct ReadResult {
+pub:
+	payloads    []string
+	valid_bytes int
+	total_bytes int
+}
+
+fn append_u32_le(mut buf []u8, v u32) {
+	for i := 0; i < 4; i++ {
+		buf << u8((v >> u32(i * 8)) & u32(0xff))
+	}
+}
+
+fn append_u64_le(mut buf []u8, v u64) {
+	for i := 0; i < 8; i++ {
+		buf << u8((v >> u64(i * 8)) & u64(0xff))
+	}
+}
+
+fn read_u32_le(data []u8, offset int) u32 {
+	mut v := u32(0)
+	for i := 0; i < 4; i++ {
+		v |= u32(data[offset + i]) << u32(i * 8)
+	}
+	return v
+}
+
+fn read_u64_le(data []u8, offset int) u64 {
+	mut v := u64(0)
+	for i := 0; i < 8; i++ {
+		v |= u64(data[offset + i]) << u64(i * 8)
+	}
+	return v
+}
+
+fn fnv1a64(data []u8) u64 {
+	mut h := u64(0xcbf29ce484222325)
+	for b in data {
+		h ^= u64(b)
+		h *= u64(0x100000001b3)
+	}
+	return h
+}
+
+// Appends one framed record to the WAL in a directory.
+// Each record is a little-endian length, an FNV-1a checksum, and the payload bytes.
+// The file is opened in append mode with synchronous writes before returning.
+pub fn append(dir string, payload string) ! {
+	os.mkdir_all(dir, mode: 0o755)!
+	payload_bytes := payload.bytes()
+	mut buf := []u8{}
+	append_u32_le(mut buf, u32(payload_bytes.len))
+	append_u64_le(mut buf, fnv1a64(payload_bytes))
+	buf << payload_bytes
+	mut f := os.open_file(os.join_path(dir, wal_filename), 'as')!
+	f.write(buf)!
+	f.flush()
+	f.close()
+}
+
+// Reads the valid record prefix of the WAL in a directory.
+// Reading stops at the first incomplete or checksum-mismatching record.
+// A missing WAL file yields zero records.
+pub fn read_records(dir string) !ReadResult {
+	path := os.join_path(dir, wal_filename)
+	if !os.exists(path) {
+		return ReadResult{
+			payloads:    []string{}
+			valid_bytes: 0
+			total_bytes: 0
+		}
+	}
+	data := os.read_bytes(path)!
+	mut payloads := []string{}
+	mut offset := 0
+	for offset < data.len {
+		if data.len - offset < record_header_len {
+			break
+		}
+		payload_len := read_u32_le(data, offset)
+		if u64(payload_len) > u64(data.len - offset - record_header_len) {
+			break
+		}
+		stored_checksum := read_u64_le(data, offset + 4)
+		start := offset + record_header_len
+		payload_bytes := data[start..start + int(payload_len)]
+		if fnv1a64(payload_bytes) != stored_checksum {
+			break
+		}
+		payloads << payload_bytes.bytestr()
+		offset = start + int(payload_len)
+	}
+	return ReadResult{
+		payloads:    payloads
+		valid_bytes: offset
+		total_bytes: data.len
+	}
+}
+
+// Truncates the WAL in a directory to the given valid byte length.
+// The valid prefix is rewritten because os.truncate zeroes content while resizing.
+// A missing WAL file is left missing.
+pub fn truncate(dir string, valid_bytes int) ! {
+	path := os.join_path(dir, wal_filename)
+	if !os.exists(path) {
+		return
+	}
+	data := os.read_bytes(path)!
+	if valid_bytes >= data.len {
+		return
+	}
+	os.write_bytes(path, data[..valid_bytes])!
+}

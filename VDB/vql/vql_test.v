@@ -478,3 +478,41 @@ fn test_unicode_string_allowed() {
 	insert := as_insert(p.statements[0])
 	assert insert.assignments[0].value.string_value == 'héllo 🌍'
 }
+
+fn test_printer_roundtrip_full_program() {
+	input := full_program()
+	printed_once := program_to_vql(must_parse(input))
+	printed_twice := program_to_vql(must_parse(printed_once))
+	assert printed_once == printed_twice
+	assert printed_once == input.trim_space()
+}
+
+fn test_printer_keeps_brackets() {
+	input := 'DATA.QUERY ALL FROM users WHERE (age /i64/ >= 18 AND active /bool/ == true) OR id /i64/ == 1/'
+	printed := program_to_vql(must_parse(input))
+	assert printed.contains('(age /i64/ >= 18 AND active /bool/ == true) OR id /i64/ == 1')
+}
+
+fn test_printer_escapes_strings() {
+	input := prog([
+		'DATA.INSERT INTO users/',
+		'\tname /str/ = "a\\nb\\t\\"q\\"\\\\;x"/',
+		'DATA/',
+	])
+	p := must_parse(input)
+	original := as_insert(p.statements[0]).assignments[0].value.string_value
+	printed := program_to_vql(p)
+	assert printed.contains('a\\nb\\t\\"q\\"\\\\;x')
+	reparsed := must_parse(printed)
+	assert as_insert(reparsed.statements[0]).assignments[0].value.string_value == original
+}
+
+fn test_printer_float_formats() {
+	input := prog([
+		'DATA.INSERT INTO users/',
+		'\tscore /f64/ = 1.0/',
+		'DATA/',
+	])
+	printed := program_to_vql(must_parse(input))
+	assert printed.contains('score /f64/ = 1.0/')
+}
