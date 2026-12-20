@@ -344,6 +344,7 @@ fn (mut p Parser) parse_create_block(base int) !Statement {
 	p.pos++
 	mut columns := []ColumnDef{}
 	mut seen := []string{}
+	mut primary_seen := false
 	mut closer_num := header.num
 	for {
 		if p.pos >= p.lines.len {
@@ -368,12 +369,78 @@ fn (mut p Parser) parse_create_block(base int) !Statement {
 		}
 		seen << name
 		typ := c.parse_type_marker()!
-		c.expect_kind(.slash, 'separate terminator')!
-		c.expect_end()!
-		columns << ColumnDef{
+		mut col := ColumnDef{
 			name: name
 			typ:  typ
 		}
+		mut seen_primary := false
+		mut seen_unique := false
+		mut seen_not_null := false
+		mut seen_null := false
+		mut seen_default := false
+		for c.peek_kind() == .word {
+			word := c.peek_text()
+			if word == 'PRIMARY' {
+				if seen_primary {
+					return error('line ${line.num}: duplicate PRIMARY KEY constraint on column ${name}')
+				}
+				if seen_null {
+					return error('line ${line.num}: primary key column ${name} cannot be NULL')
+				}
+				c.next_tok()!
+				c.expect_word('KEY')!
+				col.primary_key = true
+				col.nullable = false
+				seen_primary = true
+			} else if word == 'UNIQUE' {
+				if seen_unique {
+					return error('line ${line.num}: duplicate UNIQUE constraint on column ${name}')
+				}
+				c.next_tok()!
+				col.unique = true
+				seen_unique = true
+			} else if word == 'NOT' {
+				if seen_not_null {
+					return error('line ${line.num}: duplicate NOT NULL constraint on column ${name}')
+				}
+				if seen_null {
+					return error('line ${line.num}: column ${name} cannot be both NULL and NOT NULL')
+				}
+				c.next_tok()!
+				c.expect_word('NULL')!
+				col.nullable = false
+				seen_not_null = true
+			} else if word == 'NULL' {
+				if seen_not_null {
+					return error('line ${line.num}: column ${name} cannot be both NULL and NOT NULL')
+				}
+				if seen_primary {
+					return error('line ${line.num}: primary key column ${name} cannot be NULL')
+				}
+				c.next_tok()!
+				col.nullable = true
+				seen_null = true
+			} else if word == 'DEFAULT' {
+				if seen_default {
+					return error('line ${line.num}: duplicate DEFAULT constraint on column ${name}')
+				}
+				c.next_tok()!
+				col.default_value = c.parse_literal(typ)!
+				col.has_default = true
+				seen_default = true
+			} else {
+				break
+			}
+		}
+		c.expect_kind(.slash, 'separate terminator')!
+		c.expect_end()!
+		if col.primary_key {
+			if primary_seen {
+				return error('line ${line.num}: multiple primary keys in table ${table}')
+			}
+			primary_seen = true
+		}
+		columns << col
 		p.pos++
 	}
 	if columns.len == 0 {

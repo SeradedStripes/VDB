@@ -117,3 +117,41 @@ fn test_btree_definitions_persist() {
 	assert out[0].rows.len == 1
 	assert out[0].rows[0][0].string_value == 'Ada Lovelace'
 }
+
+fn test_column_constraints_persist() {
+	dir := fresh_dir('vdb_storage_constraints')
+	mut db := planner.new_database()
+	p := vql.parse(prog([
+		'TABLE.CREATE users/',
+		'\tid /i64/ PRIMARY KEY NOT NULL/',
+		'\temail /str/ UNIQUE NOT NULL/',
+		'\tnick /str/ NULL/',
+		'\tage /i64/ NOT NULL DEFAULT 18/',
+		'TABLE/',
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'\temail /str/ = "ada@x"/',
+		'DATA/',
+	])) or { panic(err.msg()) }
+	planner.execute(mut db, p) or { panic(err.msg()) }
+	save(db, dir, 0) or { panic(err.msg()) }
+	loaded := load(dir) or { panic(err.msg()) }
+	table := loaded.tables['users'] or { panic('users table missing') }
+	assert table.columns[0].primary_key == true
+	assert table.columns[1].unique == true
+	assert table.columns[2].nullable == true
+	assert table.columns[3].has_default == true
+	assert table.columns[3].default_value or { panic('missing default') }.int_value == 18
+	mut loaded_mut := loaded
+	ins := vql.parse(prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 2/',
+		'\temail /str/ = "bo@x"/',
+		'DATA/',
+	])) or { panic(err.msg()) }
+	planner.execute(mut loaded_mut, ins) or { panic(err.msg()) }
+	q := vql.parse('DATA.QUERY ALL FROM users WHERE id /i64/ == 2/') or { panic(err.msg()) }
+	out := planner.execute(mut loaded_mut, q) or { panic(err.msg()) }
+	assert out[0].rows[0][2].string_value == ''
+	assert out[0].rows[0][3].int_value == 18
+}

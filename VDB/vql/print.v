@@ -86,7 +86,24 @@ fn statement_lines(stmt Statement, indent int) []string {
 	if stmt is CreateTable {
 		mut lines := ['${prefix}TABLE.CREATE ${stmt.table}/']
 		for col in stmt.columns {
-			lines << '${pad}${col.name} /${syntax_type_name(col.typ)}//'
+			mut cline := '${pad}${col.name} /${syntax_type_name(col.typ)}/'
+			if col.primary_key {
+				cline += ' PRIMARY KEY'
+			}
+			if col.unique {
+				cline += ' UNIQUE'
+			}
+			if col.nullable {
+				cline += ' NULL'
+			} else {
+				cline += ' NOT NULL'
+			}
+			if col.has_default {
+				default_lit := col.default_value or { Literal{ typ: col.typ } }
+				cline += ' DEFAULT ${literal_text(default_lit)}'
+			}
+			cline += '/'
+			lines << cline
 		}
 		lines << '${prefix}TABLE/'
 		return lines

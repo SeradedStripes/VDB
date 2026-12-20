@@ -39,7 +39,7 @@ pub fn new_database() Database {
 	}
 }
 
-fn clone_database(db Database) Database {
+pub fn clone_database(db Database) Database {
 	mut tables := map[string]Table{}
 	for name, table in db.tables {
 		mut rows := [][]types.Value{}
@@ -351,6 +351,41 @@ fn value_for_assign(assign vql.TypedAssign, schema []vql.ColumnDef, table string
 	return literal_to_value(assign.value)
 }
 
+fn filler_value(col vql.ColumnDef) types.Value {
+	if col.has_default {
+		if lit := col.default_value {
+			return literal_to_value(lit)
+		}
+	}
+	mut value := types.from_int(0)
+	match col.typ {
+		.int { value = types.from_int(0) }
+		.string { value = types.from_string('') }
+		.bool { value = types.from_bool(false) }
+		.float { value = types.from_float(0.0) }
+	}
+	return value
+}
+
+fn check_unique(table Table, candidate []types.Value, exclude_pos int) ! {
+	for ci, col in table.columns {
+		if !col.unique && !col.primary_key {
+			continue
+		}
+		if ci >= candidate.len {
+			continue
+		}
+		for ri, row in table.rows {
+			if ri == exclude_pos {
+				continue
+			}
+			if ci < row.len && cmp_typed_values(candidate[ci], row[ci]) == 0 {
+				return error('unique constraint violated for column ${col.name} in table ${table.name}')
+			}
+		}
+	}
+}
+
 fn cmp_i64(a i64, b i64) int {
 	if a < b {
 		return -1
@@ -471,15 +506,23 @@ fn execute_insert(stmt vql.Insert, mut db Database) ! {
 	mut table := get_table(db, stmt.table)!
 	mut row := []types.Value{}
 	for ci := 0; ci < table.columns.len; ci++ {
-		row << types.from_int(0)
+		row << filler_value(table.columns[ci])
 	}
+	mut assigned_idxs := []int{}
 	for assign in stmt.assignments {
 		idx := column_index(table.columns, assign.column)
 		if idx < 0 {
 			return error('unknown column ${assign.column} in table ${stmt.table}')
 		}
+		assigned_idxs << idx
 		row[idx] = value_for_assign(assign, table.columns, stmt.table)!
 	}
+	for ci, col in table.columns {
+		if ci !in assigned_idxs && !col.has_default && !col.nullable {
+			return error('missing assignment for column ${col.name} in table ${stmt.table}')
+		}
+	}
+	check_unique(table, row, -1)!
 	row_id := table.next_row_id
 	table.next_row_id++
 	table.row_ids << row_id
@@ -586,6 +629,11 @@ fn execute_update(stmt vql.Update, mut db Database) ! {
 		if !eval_condition(stmt.cond, table.columns, table.rows[ri], stmt.table)! {
 			continue
 		}
+		mut candidate := table.rows[ri].clone()
+		for ti, target_idx in target_idxs {
+			candidate[target_idx] = target_values[ti]
+		}
+		check_unique(table, candidate, ri)!
 		if ri < table.row_ids.len {
 			index_remove_all(mut table, table.row_ids[ri], table.rows[ri])
 		}
@@ -714,6 +762,7 @@ fn execute_statement(stmt vql.Statement, mut db Database, mut outcomes []QueryRe
 // Query outcomes are returned in execution order, including queries inside transaction blocks.
 // DESCRIBE produces no outcome in this milestone.
 // A transaction block runs against a snapshot and restores it on rollback or on a runtime error.
+// Runtime constraint failures may leave earlier statements of a direct planner program applied.
 pub fn execute(mut db Database, program vql.Program) ![]QueryResult {
 	validation.validate_with_indexes(program, catalog_of(db), index_specs(db))!
 	mut outcomes := []QueryResult{}

@@ -215,3 +215,60 @@ fn test_validate_drop_unknown_index() {
 	}
 	assert false
 }
+
+fn test_insert_missing_nullable_and_default_allowed() {
+	catalog := {
+		'users': [
+			vql.ColumnDef{
+				name: 'id'
+				typ:  vql.ValType.int
+			},
+			vql.ColumnDef{
+				name:     'nick'
+				typ:      vql.ValType.string
+				nullable: true
+			},
+			vql.ColumnDef{
+				name:          'age'
+				typ:           vql.ValType.int
+				has_default:   true
+				default_value: vql.Literal{
+					typ:       vql.ValType.int
+					int_value: 18
+				}
+			},
+		]
+	}
+	must_validate(prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'DATA/',
+	]), catalog)
+}
+
+fn test_validate_default_type_mismatch() {
+	catalog := users_catalog()
+	program := vql.Program{
+		statements: [
+			vql.Statement(vql.CreateTable{
+				table:   'things'
+				columns: [
+					vql.ColumnDef{
+						name:          'age'
+						typ:           vql.ValType.int
+						has_default:   true
+						default_value: vql.Literal{
+							typ:          vql.ValType.string
+							string_value: 'old'
+						}
+					},
+				]
+			}),
+		]
+	}
+	validate(program, catalog) or {
+		assert err.msg().contains('type mismatch')
+		return
+	}
+	assert false
+}

@@ -242,3 +242,40 @@ fn test_btree_replayed_from_wal() {
 	assert out[0].rows.len == 1
 	assert out[0].rows[0][0].string_value == 'Ada'
 }
+
+fn test_unique_violation_is_not_logged() {
+	dir := fresh_dir('vdb_recovery_unique_not_logged')
+	mut db := planner.new_database()
+	mut wal_records := 0
+	wal_records = exec_persistent(mut db, dir, prog([
+		'TABLE.CREATE users/',
+		'\tid /i64/ PRIMARY KEY NOT NULL/',
+		'\tname /str/ NOT NULL/',
+		'TABLE/',
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'\tname /str/ = "Ada"/',
+		'DATA/',
+	]), wal_records).wal_records
+	before := wal.read_records(dir) or { panic(err.msg()) }
+	dup := vql.parse(prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'\tname /str/ = "Other"/',
+		'DATA/',
+	])) or { panic(err.msg()) }
+	mut msg := ''
+	execute(mut db, dir, dup, wal_records) or {
+		msg = err.msg()
+	}
+	assert msg.contains('unique constraint')
+	after := wal.read_records(dir) or { panic(err.msg()) }
+	assert after.payloads.len == before.payloads.len
+	reopened := open(dir) or { panic(err.msg()) }
+	assert reopened.wal_records == before.payloads.len
+	mut db2 := reopened.db
+	q := vql.parse('DATA.QUERY name FROM users/') or { panic(err.msg()) }
+	out := planner.execute(mut db2, q) or { panic(err.msg()) }
+	assert out[0].rows.len == 1
+	assert out[0].rows[0][0].string_value == 'Ada'
+}

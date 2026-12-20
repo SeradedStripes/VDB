@@ -72,11 +72,11 @@ fn as_tx(s Statement) TxBlock {
 fn full_program() string {
 	return prog([
 		'TABLE.CREATE users/',
-		'\tid /i64//',
-		'\tname /str//',
-		'\tage /i64//',
-		'\tactive /bool//',
-		'\tscore /f64//',
+		'\tid /i64/ NOT NULL/',
+		'\tname /str/ NOT NULL/',
+		'\tage /i64/ NOT NULL/',
+		'\tactive /bool/ NOT NULL/',
+		'\tscore /f64/ NOT NULL/',
 		'TABLE/',
 		'DATA.INSERT INTO users/',
 		'\tid /i64/ = 1/',
@@ -276,8 +276,8 @@ fn test_insert_duplicate_column_rejected() {
 fn test_create_duplicate_column_rejected() {
 	input := prog([
 		'TABLE.CREATE users/',
-		'\tid /i64//',
-		'\tid /i64//',
+		'\tid /i64/ NOT NULL/',
+		'\tid /i64/ NOT NULL/',
 		'TABLE/',
 	])
 	assert parse_err(input).contains('duplicate column')
@@ -320,7 +320,7 @@ fn test_space_indentation_rejected() {
 }
 
 fn test_unterminated_block_rejected() {
-	input := prog(['TABLE.CREATE users/', '\tid /i64//'])
+	input := prog(['TABLE.CREATE users/', '\tid /i64/ NOT NULL/'])
 	assert parse_err(input).contains('unterminated TABLE.CREATE')
 }
 
@@ -547,4 +547,60 @@ fn test_index_inside_tx_rejected() {
 		'TX/',
 	])
 	assert parse_err(input).contains('not allowed inside a TX block')
+}
+
+fn test_column_constraints_parse_and_print() {
+	input := prog([
+		'TABLE.CREATE users/',
+		'\tid /i64/ PRIMARY KEY NOT NULL/',
+		'\temail /str/ UNIQUE NOT NULL/',
+		'\tnick /str/ NULL DEFAULT "n/a"/',
+		'\tage /i64/ NOT NULL DEFAULT 18/',
+		'TABLE/',
+	])
+	p := must_parse(input)
+	create := as_create(p.statements[0])
+	assert create.columns[0].primary_key == true
+	assert create.columns[0].nullable == false
+	assert create.columns[1].unique == true
+	assert create.columns[2].nullable == true
+	assert create.columns[2].has_default == true
+	assert create.columns[2].default_value or { panic('missing default') }.string_value == 'n/a'
+	assert create.columns[3].has_default == true
+	assert create.columns[3].default_value or { panic('missing default') }.int_value == 18
+	assert program_to_vql(p) == input
+}
+
+fn test_multiple_primary_keys_rejected() {
+	input := prog([
+		'TABLE.CREATE t/',
+		'\ta /i64/ PRIMARY KEY/',
+		'\tb /i64/ PRIMARY KEY/',
+		'TABLE/',
+	])
+	assert parse_err(input).contains('multiple primary keys')
+}
+
+fn test_primary_key_null_conflict_rejected() {
+	input := prog([
+		'TABLE.CREATE t/',
+		'\ta /i64/ PRIMARY KEY NULL/',
+		'TABLE/',
+	])
+	assert parse_err(input).contains('cannot be NULL')
+	input2 := prog([
+		'TABLE.CREATE t/',
+		'\ta /i64/ NULL PRIMARY KEY/',
+		'TABLE/',
+	])
+	assert parse_err(input2).contains('cannot be NULL')
+}
+
+fn test_duplicate_constraint_rejected() {
+	input := prog([
+		'TABLE.CREATE t/',
+		'\ta /i64/ UNIQUE UNIQUE/',
+		'TABLE/',
+	])
+	assert parse_err(input).contains('duplicate UNIQUE')
 }

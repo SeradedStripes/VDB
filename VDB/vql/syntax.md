@@ -86,18 +86,33 @@ A statement terminator slash always follows as its own token when the line ends.
 `TABLE.CREATE` opens a block.
 The header line is `TABLE.CREATE table_name/`.
 Each following line defines one column at one tab of indentation.
-A column line has the form `name /type//`.
+A column line has the form `name /type/ CONSTRAINT.../`.
 The final slash on a column line is the separate mandatory terminator.
 A block must define at least one column.
 Duplicate column names in one block are a parse error.
+Defining more than one primary key column in one block is a parse error.
 The block closes with a bare `TABLE/` line at zero indentation.
+Columns are NOT NULL by default.
+An explicit `NULL` marker makes a column nullable.
+An explicit `NOT NULL` marker affirms the default.
+`PRIMARY KEY` marks the sole primary key column and implies NOT NULL.
+A column cannot be both `NULL` and `NOT NULL`.
+A primary key column cannot be `NULL`.
+Each constraint may appear at most once on a column.
+`UNIQUE` rejects duplicate values in the column across rows.
+`PRIMARY KEY` rejects duplicate values in the column across rows.
+`DEFAULT literal` supplies the value used when an insert omits the column.
+The default literal kind must match the column type.
+A nullable column without a default fills with the typed zero value when an insert omits it.
+A NOT NULL column without a default must be assigned by every insert.
+A missing assignment for a NOT NULL column without a default is a validation error.
 
 ```text
 TABLE.CREATE users/
-	id /i64//
-	name /str//
-	active /bool//
-	score /f64//
+	id /i64/ PRIMARY KEY NOT NULL/
+	name /str/ UNIQUE NOT NULL/
+	nick /str/ NULL DEFAULT "n/a"/
+	age /i64/ NOT NULL DEFAULT 18/
 TABLE/
 ```
 
@@ -273,6 +288,9 @@ Ordering operators are valid only on `i64` and `f64` columns.
 Equality operators (`==`, `!=`) are valid on every column type.
 An insert that omits a schema column is a validation error.
 Duplicate assignments and duplicate columns remain parse errors from the parser stage.
+Multiple primary key markers in one table are a parse error.
+A default literal whose kind differs from its column type is a validation error.
+Unique and primary key violations are execution errors and are checked before a WAL record is written during durable execution.
 Trailing tokens after an instruction terminator remain parse errors from the parser stage.
 `TABLE.CREATE` adds its table to the working catalog for the rest of the program.
 `TABLE.DROP` removes its table from the working catalog for the rest of the program.
@@ -287,7 +305,8 @@ instruction    := table_create | table_describe | table_drop
                   | data_insert | data_query | data_update | data_delete
                   | index_create | index_drop | tx_block
 table_create   := 'TABLE.CREATE' ident '/' column_def+ 'TABLE' '/'
-column_def     := ident '/' type '/' '/'
+column_def     := ident '/' type '/' constraint* '/'
+constraint     := 'PRIMARY' 'KEY' | 'UNIQUE' | 'NOT' 'NULL' | 'NULL' | 'DEFAULT' literal
 table_describe := 'TABLE.DESCRIBE' ident '/'
 table_drop     := 'TABLE.DROP' ident 'CONFIRM' '/'
 data_insert    := 'DATA.INSERT' 'INTO' ident '/' typed_assign_line+ 'DATA' '/'

@@ -417,3 +417,87 @@ fn test_btree_drop_then_range_scans() {
 	assert out[0].used_index == false
 	assert out[0].rows.len == 2
 }
+
+fn create_constrained_users(mut db Database) {
+	_ = exec(mut db, prog([
+		'TABLE.CREATE users/',
+		'\tid /i64/ PRIMARY KEY NOT NULL/',
+		'\temail /str/ UNIQUE NOT NULL/',
+		'\tnick /str/ NULL/',
+		'\tage /i64/ NOT NULL DEFAULT 18/',
+		'TABLE/',
+	]))
+}
+
+fn test_primary_key_and_unique_enforced() {
+	mut db := new_database()
+	create_constrained_users(mut db)
+	_ = exec(mut db, prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'\temail /str/ = "ada@x"/',
+		'\tnick /str/ = "a"/',
+		'\tage /i64/ = 36/',
+		'DATA/',
+	]))
+	assert exec_err(mut db, prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'\temail /str/ = "other@x"/',
+		'DATA/',
+	])).contains('unique constraint')
+	assert exec_err(mut db, prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 2/',
+		'\temail /str/ = "ada@x"/',
+		'DATA/',
+	])).contains('unique constraint')
+	out := exec(mut db, 'DATA.QUERY ALL FROM users/')
+	assert out[0].rows.len == 1
+}
+
+fn test_unique_update_enforced() {
+	mut db := new_database()
+	create_constrained_users(mut db)
+	_ = exec(mut db, prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'\temail /str/ = "ada@x"/',
+		'DATA/',
+	]))
+	_ = exec(mut db, prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 2/',
+		'\temail /str/ = "bo@x"/',
+		'DATA/',
+	]))
+	assert exec_err(mut db, 'DATA.UPDATE users SET email /str/ = "ada@x" WHERE id /i64/ == 2/').contains('unique constraint')
+	out := exec(mut db, 'DATA.QUERY email FROM users WHERE id /i64/ == 2/')
+	assert out[0].rows[0][0].string_value == 'bo@x'
+}
+
+fn test_default_and_nullable_fill_on_insert() {
+	mut db := new_database()
+	create_constrained_users(mut db)
+	_ = exec(mut db, prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 7/',
+		'\temail /str/ = "zed@x"/',
+		'DATA/',
+	]))
+	out := exec(mut db, 'DATA.QUERY ALL FROM users/')
+	assert out[0].rows.len == 1
+	assert out[0].rows[0][2].string_value == ''
+	assert out[0].rows[0][3].int_value == 18
+}
+
+fn test_required_column_missing_rejected() {
+	mut db := new_database()
+	create_constrained_users(mut db)
+	assert exec_err(mut db, prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 7/',
+		'\tnick /str/ = "z"/',
+		'DATA/',
+	])).contains('missing assignment')
+}

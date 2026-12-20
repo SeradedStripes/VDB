@@ -337,3 +337,47 @@ fn test_btree_range_equivalence() {
 	assert_rows_match(out4[0], expected4)
 	lifecycle.close(mut reopened) or { panic(err.msg()) }
 }
+
+fn test_constraints_end_to_end() {
+	dir := fresh_dir('vdb_integration_constraints')
+	mut s := lifecycle.open(dir) or { panic(err.msg()) }
+	_ = lifecycle.execute_text(mut s, prog([
+		'TABLE.CREATE users/',
+		'\tid /i64/ PRIMARY KEY NOT NULL/',
+		'\temail /str/ UNIQUE NOT NULL/',
+		'\tnick /str/ NULL/',
+		'\tage /i64/ NOT NULL DEFAULT 18/',
+		'TABLE/',
+	])) or { panic(err.msg()) }
+	_ = lifecycle.execute_text(mut s, prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'\temail /str/ = "ada@x"/',
+		'DATA/',
+	])) or { panic(err.msg()) }
+	mut msg := ''
+	lifecycle.execute_text(mut s, prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 2/',
+		'\temail /str/ = "ada@x"/',
+		'DATA/',
+	])) or {
+		msg = err.msg()
+	}
+	assert msg.contains('unique constraint')
+	_ = lifecycle.execute_text(mut s, prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 2/',
+		'\temail /str/ = "bo@x"/',
+		'\tage /i64/ = 30/',
+		'DATA/',
+	])) or { panic(err.msg()) }
+	lifecycle.close(mut s) or { panic(err.msg()) }
+	mut reopened := lifecycle.open(dir) or { panic(err.msg()) }
+	out := lifecycle.execute_text(mut reopened, 'DATA.QUERY ALL FROM users/') or { panic(err.msg()) }
+	assert out[0].rows.len == 2
+	assert out[0].rows[0][2].string_value == ''
+	assert out[0].rows[0][3].int_value == 18
+	assert out[0].rows[1][3].int_value == 30
+	lifecycle.close(mut reopened) or { panic(err.msg()) }
+}

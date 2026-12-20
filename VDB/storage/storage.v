@@ -91,6 +91,52 @@ fn kind_for(t vql.ValType) types.Kind {
 	return kind
 }
 
+fn encode_literal(lit vql.Literal) string {
+	mut out := ''
+	match lit.typ {
+		.int { out = 'i64:${lit.int_value}' }
+		.string { out = 'str:"${types.escape_string(lit.string_value)}"' }
+		.bool {
+			if lit.bool_value {
+				out = 'bool:true'
+			} else {
+				out = 'bool:false'
+			}
+		}
+		.float { out = 'f64:${types.format_float(lit.float_value)}' }
+	}
+	return out
+}
+
+fn literal_for_value(value types.Value) vql.Literal {
+	match value.kind {
+		.int {
+			return vql.Literal{
+				typ:       vql.ValType.int
+				int_value: value.int_value
+			}
+		}
+		.string {
+			return vql.Literal{
+				typ:          vql.ValType.string
+				string_value: value.string_value
+			}
+		}
+		.bool {
+			return vql.Literal{
+				typ:        vql.ValType.bool
+				bool_value: value.bool_value
+			}
+		}
+		.float {
+			return vql.Literal{
+				typ:         vql.ValType.float
+				float_value: value.float_value
+			}
+		}
+	}
+}
+
 fn serialize(db planner.Database) string {
 	mut names := db.tables.keys()
 	names.sort()
@@ -99,7 +145,23 @@ fn serialize(db planner.Database) string {
 		table := db.tables[name] or { continue }
 		out += 'TABLE ${name} ${table.columns.len}\n'
 		for col in table.columns {
-			out += 'COL ${col.name} ${syntax_type_name(col.typ)}\n'
+			mut cline := 'COL ${col.name} ${syntax_type_name(col.typ)}'
+			if col.primary_key {
+				cline += ' PRIMARY KEY'
+			}
+			if col.unique {
+				cline += ' UNIQUE'
+			}
+			if col.nullable {
+				cline += ' NULL'
+			} else {
+				cline += ' NOT NULL'
+			}
+			if col.has_default {
+				default_lit := col.default_value or { vql.Literal{ typ: col.typ } }
+				cline += ' DEFAULT ${encode_literal(default_lit)}'
+			}
+			out += '${cline}\n'
 		}
 		out += 'NEXTID ${table.next_row_id}\n'
 		for ri, row in table.rows {
@@ -177,12 +239,13 @@ fn parse_payload(payload string) !planner.Database {
 		}
 		i++
 		mut cols := []vql.ColumnDef{}
+		mut primary_count := 0
 		for ci := 0; ci < ncols; ci++ {
 			if i >= lines.len {
 				return error('corrupt snapshot: truncated TABLE ${table_name}')
 			}
-			cparts := lines[i].split(' ')
-			if cparts.len != 3 || cparts[0] != 'COL' {
+			cparts := types.split_values(lines[i])
+			if cparts.len < 3 || cparts[0] != 'COL' {
 				return error('corrupt snapshot: malformed COL line ${i + 1}')
 			}
 			ctyp := valtype_for_syntax(cparts[2]) or {
@@ -193,10 +256,75 @@ fn parse_payload(payload string) !planner.Database {
 					return error('corrupt snapshot: duplicate column ${cparts[1]}')
 				}
 			}
-			cols << vql.ColumnDef{
+			mut col := vql.ColumnDef{
 				name: cparts[1]
 				typ:  ctyp
 			}
+			mut seen_primary := false
+			mut seen_unique := false
+			mut seen_not_null := false
+			mut seen_null := false
+			mut seen_default := false
+			mut ti := 3
+			for ti < cparts.len {
+				tok := cparts[ti]
+				if tok == 'PRIMARY' {
+					if seen_primary || ti + 1 >= cparts.len || cparts[ti + 1] != 'KEY' {
+						return error('corrupt snapshot: malformed PRIMARY KEY at line ${i + 1}')
+					}
+					if seen_null {
+						return error('corrupt snapshot: primary key column ${col.name} cannot be NULL')
+					}
+					col.primary_key = true
+					col.nullable = false
+					seen_primary = true
+					ti += 2
+				} else if tok == 'UNIQUE' {
+					if seen_unique {
+						return error('corrupt snapshot: duplicate UNIQUE at line ${i + 1}')
+					}
+					col.unique = true
+					seen_unique = true
+					ti++
+				} else if tok == 'NOT' {
+					if seen_not_null || seen_null || ti + 1 >= cparts.len || cparts[ti + 1] != 'NULL' {
+						return error('corrupt snapshot: malformed NOT NULL at line ${i + 1}')
+					}
+					col.nullable = false
+					seen_not_null = true
+					ti += 2
+				} else if tok == 'NULL' {
+					if seen_not_null || seen_null || seen_primary {
+						return error('corrupt snapshot: conflicting NULL constraint at line ${i + 1}')
+					}
+					col.nullable = true
+					seen_null = true
+					ti++
+				} else if tok == 'DEFAULT' {
+					if seen_default || ti + 1 >= cparts.len {
+						return error('corrupt snapshot: malformed DEFAULT at line ${i + 1}')
+					}
+					default_value := types.decode(cparts[ti + 1]) or {
+						return error('corrupt snapshot: invalid DEFAULT value at line ${i + 1}')
+					}
+					if default_value.kind != kind_for(ctyp) {
+						return error('corrupt snapshot: DEFAULT type mismatch at line ${i + 1}')
+					}
+					col.default_value = literal_for_value(default_value)
+					col.has_default = true
+					seen_default = true
+					ti += 2
+				} else {
+					return error('corrupt snapshot: unknown COL constraint ${tok} at line ${i + 1}')
+				}
+			}
+			if col.primary_key {
+				primary_count++
+				if primary_count > 1 {
+					return error('corrupt snapshot: multiple primary keys in table ${table_name}')
+				}
+			}
+			cols << col
 			i++
 		}
 		if i >= lines.len {

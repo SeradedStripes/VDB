@@ -20,10 +20,18 @@ pub:
 }
 
 // One column definition inside a TABLE.CREATE block.
+// Columns are NOT NULL unless nullable is set by an explicit NULL marker.
+// A primary key column is always treated as not nullable.
 pub struct ColumnDef {
 pub:
 	name string
 	typ  ValType
+pub mut:
+	primary_key   bool
+	unique        bool
+	nullable      bool
+	has_default   bool
+	default_value ?Literal
 }
 
 // A named assignment with an explicit type and a matching literal.

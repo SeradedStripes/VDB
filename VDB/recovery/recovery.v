@@ -71,7 +71,9 @@ pub fn open(dir string) !OpenResult {
 
 // Executes a program durably against a database directory.
 // The program is validated before anything is logged or applied.
-// Each mutating statement is appended to the WAL before it is applied.
+// Each mutating statement is trial-executed on a cloned database before logging.
+// A statement that fails trial execution is neither logged nor applied.
+// Each mutating statement is appended to the WAL before it is applied for real.
 // Read-only statements are applied without logging and their outcomes are returned.
 // A transaction block is logged as one record before the block is applied.
 // The result carries the updated WAL record count for the caller to thread through later calls.
@@ -80,12 +82,16 @@ pub fn execute(mut db planner.Database, dir string, program vql.Program, wal_rec
 	mut outcomes := []planner.QueryResult{}
 	mut count := wal_records
 	for stmt in program.statements {
-		if is_mutating(stmt) {
-			wal.append(dir, vql.statement_to_vql(stmt))!
-			count++
-		}
 		single := vql.Program{
 			statements: [stmt]
+		}
+		if is_mutating(stmt) {
+			mut trial := planner.clone_database(db)
+			planner.execute(mut trial, single) or {
+				return error(err.msg())
+			}
+			wal.append(dir, vql.statement_to_vql(stmt))!
+			count++
 		}
 		stmt_outcomes := planner.execute(mut db, single)!
 		outcomes << stmt_outcomes

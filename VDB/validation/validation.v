@@ -81,6 +81,26 @@ fn validate_statement(stmt vql.Statement, mut catalog map[string][]vql.ColumnDef
 		if stmt.table in catalog {
 			return error('table ${stmt.table} already exists')
 		}
+		mut primary_count := 0
+		for col in stmt.columns {
+			if col.primary_key {
+				primary_count++
+				if col.nullable {
+					return error('primary key column ${col.name} cannot be NULL')
+				}
+			}
+			if col.has_default {
+				lit := col.default_value or {
+					return error('column ${col.name} in table ${stmt.table} has a default flag without a value')
+				}
+				if lit.typ != col.typ {
+					return error('type mismatch for column ${col.name} in table ${stmt.table}: expected ${type_name(col.typ)}, found ${type_name(lit.typ)}')
+				}
+			}
+		}
+		if primary_count > 1 {
+			return error('multiple primary keys in table ${stmt.table}')
+		}
 		catalog[stmt.table] = stmt.columns
 		return
 	}
@@ -92,7 +112,7 @@ fn validate_statement(stmt vql.Statement, mut catalog map[string][]vql.ColumnDef
 			assigned << assign.column
 		}
 		for col in schema {
-			if col.name !in assigned {
+			if col.name !in assigned && !col.has_default && !col.nullable {
 				return error('missing assignment for column ${col.name} in table ${stmt.table}')
 			}
 		}
