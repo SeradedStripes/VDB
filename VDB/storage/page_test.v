@@ -1,5 +1,6 @@
 module storage
 
+import memory
 import os
 
 fn test_page_cache_put_get_flush_roundtrip() {
@@ -54,7 +55,7 @@ fn test_page_cache_detects_corruption() {
 	cache.put(0, 'hello'.bytes()) or { panic(err.msg()) }
 	cache.flush() or { panic(err.msg()) }
 	mut data := os.read_bytes(path) or { panic(err.msg()) }
-	data[page_header_len] = data[page_header_len] ^ u8(0xff)
+	data[memory.page_header_len] = data[memory.page_header_len] ^ u8(0xff)
 	os.write_bytes(path, data) or { panic(err.msg()) }
 	mut reader := new_page_cache(path, 2)
 	reader.get(0) or {

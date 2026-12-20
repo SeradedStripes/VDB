@@ -1,6 +1,7 @@
 module planner
 
 import indexing
+import os
 import types
 import validation
 import vql
@@ -11,9 +12,7 @@ pub:
 	name    string
 	columns []vql.ColumnDef
 pub mut:
-	rows           [][]types.Value
-	row_ids        []i64
-	next_row_id    i64
+	row_store      &RowStore = unsafe { nil }
 	version        u64
 	indexes        map[string]indexing.HashIndex
 	sorted_indexes map[string]indexing.BTreeIndex
@@ -22,6 +21,7 @@ pub mut:
 // An in-memory database holding named tables.
 pub struct Database {
 pub mut:
+	dir    string
 	tables map[string]Table
 }
 
@@ -40,13 +40,32 @@ pub fn new_database() Database {
 	}
 }
 
+// Builds a table backed by a row store populated with the given rows.
+pub fn make_table(dir string, name string, columns []vql.ColumnDef, rows [][]types.Value, row_ids []i64, next_row_id i64, indexes map[string]indexing.HashIndex, sorted_indexes map[string]indexing.BTreeIndex) !Table {
+	mut store := new_row_store(dir, name)!
+	for ri, row in rows {
+		store.append_with_id(row_ids[ri], row)!
+	}
+	store.next_row_id = next_row_id
+	return Table{
+		name:           name
+		columns:        columns
+		row_store:      store
+		version:        u64(0)
+		indexes:        indexes
+		sorted_indexes: sorted_indexes
+	}
+}
+
+// Returns every live located row in a table in insertion order.
+pub fn located_rows(table Table) ![]LocatedRow {
+	mut store := table.row_store
+	return store.scan_all()!
+}
+
 pub fn clone_database(db Database) Database {
 	mut tables := map[string]Table{}
 	for name, table in db.tables {
-		mut rows := [][]types.Value{}
-		for row in table.rows {
-			rows << row.clone()
-		}
 		mut indexes := map[string]indexing.HashIndex{}
 		for idx_name, idx in table.indexes {
 			indexes[idx_name] = idx.clone()
@@ -55,18 +74,18 @@ pub fn clone_database(db Database) Database {
 		for idx_name, idx in table.sorted_indexes {
 			sorted_indexes[idx_name] = idx.clone_btree()
 		}
+		cloned_store := table.row_store.clone_store() or { panic(err.msg()) }
 		tables[name] = Table{
 			name:           table.name
 			columns:        table.columns
-			rows:           rows
-			row_ids:        table.row_ids.clone()
-			next_row_id:    table.next_row_id
+			row_store:      cloned_store
 			version:        table.version
 			indexes:        indexes
 			sorted_indexes: sorted_indexes
 		}
 	}
 	return Database{
+		dir:    db.dir
 		tables: tables
 	}
 }
@@ -166,15 +185,6 @@ fn index_exists(db Database, name string) bool {
 		}
 	}
 	return false
-}
-
-fn row_position(table Table, row_id i64) int {
-	for idx, id in table.row_ids {
-		if id == row_id {
-			return idx
-		}
-	}
-	return -1
 }
 
 fn indexable_equality(table Table, cond vql.Condition) ?vql.Comparison {
@@ -369,7 +379,7 @@ fn filler_value(col vql.ColumnDef) types.Value {
 	return value
 }
 
-fn check_unique(table Table, candidate []types.Value, exclude_pos int) ! {
+fn check_unique(table Table, existing []LocatedRow, candidate []types.Value, exclude_row_id i64) ! {
 	for ci, col in table.columns {
 		if !col.unique && !col.primary_key {
 			continue
@@ -377,11 +387,11 @@ fn check_unique(table Table, candidate []types.Value, exclude_pos int) ! {
 		if ci >= candidate.len {
 			continue
 		}
-		for ri, row in table.rows {
-			if ri == exclude_pos {
+		for existing_row in existing {
+			if existing_row.row_id == exclude_row_id {
 				continue
 			}
-			if ci < row.len && cmp_typed_values(candidate[ci], row[ci]) == 0 {
+			if ci < existing_row.values.len && cmp_typed_values(candidate[ci], existing_row.values[ci]) == 0 {
 				return error('unique constraint violated for column ${col.name} in table ${table.name}')
 			}
 		}
@@ -503,12 +513,11 @@ fn execute_create(stmt vql.CreateTable, mut db Database) ! {
 	if stmt.table in db.tables {
 		return error('table ${stmt.table} already exists')
 	}
+	store := new_row_store(db.dir, stmt.table)!
 	db.tables[stmt.table] = Table{
 		name:           stmt.table
 		columns:        stmt.columns
-		rows:           [][]types.Value{}
-		row_ids:        []i64{}
-		next_row_id:    i64(1)
+		row_store:      store
 		indexes:        map[string]indexing.HashIndex{}
 		sorted_indexes: map[string]indexing.BTreeIndex{}
 	}
@@ -534,13 +543,11 @@ fn execute_insert(stmt vql.Insert, mut db Database) ! {
 			return error('missing assignment for column ${col.name} in table ${stmt.table}')
 		}
 	}
-	check_unique(table, row, -1)!
+	existing := table.row_store.scan_all()!
+	check_unique(table, existing, row, -1)!
 	check_constraints(table, row)!
-	row_id := table.next_row_id
-	table.next_row_id++
-	table.row_ids << row_id
+	row_id := table.row_store.append(row)!
 	index_add_all(mut table, row_id, row)
-	table.rows << row
 	table.version++
 	db.tables[stmt.table] = table
 }
@@ -560,7 +567,8 @@ fn execute_query(stmt vql.Query, db Database, mut outcomes []QueryResult) ! {
 			resolved << col_name
 		}
 	}
-	mut positions := []int{}
+	located := table.row_store.scan_all()!
+	mut candidate_ids := []i64{}
 	mut used_index := false
 	if cond := stmt.cond {
 		mut hash_done := false
@@ -568,16 +576,10 @@ fn execute_query(stmt vql.Query, db Database, mut outcomes []QueryResult) ! {
 			if find_sorted_index_name_for_column(table, eq_cmp.column).len == 0 {
 				idx_name := find_index_name_for_column(table, eq_cmp.column)
 				mut idx := table.indexes[idx_name] or { indexing.new_hash_index(idx_name, stmt.table, eq_cmp.column) }
-				mut candidate_ids := idx.lookup(literal_to_value(eq_cmp.value))
+				candidate_ids = idx.lookup(literal_to_value(eq_cmp.value))
 				candidate_ids.sort()
 				used_index = true
 				hash_done = true
-				for candidate_id in candidate_ids {
-					pos := row_position(table, candidate_id)
-					if pos >= 0 {
-						positions << pos
-					}
-				}
 			}
 		}
 		if !hash_done {
@@ -585,26 +587,21 @@ fn execute_query(stmt vql.Query, db Database, mut outcomes []QueryResult) ! {
 				mut idx := table.sorted_indexes[range_plan.index_name] or {
 					indexing.new_btree_index(range_plan.index_name, stmt.table, '', 16)
 				}
-				mut candidate_ids := idx.lookup_range(range_plan.has_lo, range_plan.lo, range_plan.lo_inclusive, range_plan.has_hi, range_plan.hi, range_plan.hi_inclusive)
+				candidate_ids = idx.lookup_range(range_plan.has_lo, range_plan.lo, range_plan.lo_inclusive, range_plan.has_hi, range_plan.hi, range_plan.hi_inclusive)
 				candidate_ids.sort()
 				used_index = true
-				for candidate_id in candidate_ids {
-					pos := row_position(table, candidate_id)
-					if pos >= 0 {
-						positions << pos
-					}
-				}
 			}
 		}
 	}
-	if !used_index {
-		for ri := 0; ri < table.rows.len; ri++ {
-			positions << ri
+	mut visible := []LocatedRow{}
+	for row in located {
+		if !used_index || row.row_id in candidate_ids {
+			visible << row
 		}
 	}
 	mut out_rows := [][]types.Value{}
-	for pos in positions {
-		row := table.rows[pos]
+	for located_row in visible {
+		row := located_row.values
 		mut include := true
 		if cond := stmt.cond {
 			include = eval_condition(cond, table.columns, row, stmt.table)!
@@ -639,25 +636,20 @@ fn execute_update(stmt vql.Update, mut db Database) ! {
 		target_idxs << idx
 		target_values << value
 	}
-	for ri := 0; ri < table.rows.len; ri++ {
-		if !eval_condition(stmt.cond, table.columns, table.rows[ri], stmt.table)! {
+	existing := table.row_store.scan_all()!
+	for located_row in existing {
+		if !eval_condition(stmt.cond, table.columns, located_row.values, stmt.table)! {
 			continue
 		}
-		mut candidate := table.rows[ri].clone()
+		mut candidate := located_row.values.clone()
 		for ti, target_idx in target_idxs {
 			candidate[target_idx] = target_values[ti]
 		}
-		check_unique(table, candidate, ri)!
+		check_unique(table, existing, candidate, located_row.row_id)!
 		check_constraints(table, candidate)!
-		if ri < table.row_ids.len {
-			index_remove_all(mut table, table.row_ids[ri], table.rows[ri])
-		}
-		for ti, target_idx in target_idxs {
-			table.rows[ri][target_idx] = target_values[ti]
-		}
-		if ri < table.row_ids.len {
-			index_add_all(mut table, table.row_ids[ri], table.rows[ri])
-		}
+		index_remove_all(mut table, located_row.row_id, located_row.values)
+		table.row_store.update(located_row.row_id, candidate)!
+		index_add_all(mut table, located_row.row_id, candidate)
 	}
 	table.version++
 	db.tables[stmt.table] = table
@@ -665,20 +657,13 @@ fn execute_update(stmt vql.Update, mut db Database) ! {
 
 fn execute_delete(stmt vql.Delete, mut db Database) ! {
 	mut table := get_table(db, stmt.table)!
-	mut kept := [][]types.Value{}
-	mut kept_ids := []i64{}
-	for ri, row in table.rows {
-		if !eval_condition(stmt.cond, table.columns, row, stmt.table)! {
-			kept << row
-			if ri < table.row_ids.len {
-				kept_ids << table.row_ids[ri]
-			}
-		} else if ri < table.row_ids.len {
-			index_remove_all(mut table, table.row_ids[ri], row)
+	existing := table.row_store.scan_all()!
+	for located_row in existing {
+		if eval_condition(stmt.cond, table.columns, located_row.values, stmt.table)! {
+			index_remove_all(mut table, located_row.row_id, located_row.values)
+			table.row_store.delete(located_row.row_id)!
 		}
 	}
-	table.rows = kept
-	table.row_ids = kept_ids
 	table.version++
 	db.tables[stmt.table] = table
 }
@@ -695,10 +680,17 @@ fn execute_create_index(stmt vql.CreateIndex, mut db Database) ! {
 	if find_index_name_for_column(table, stmt.column).len > 0 {
 		return error('index already exists for table ${stmt.table} column ${stmt.column}')
 	}
+	located := table.row_store.scan_all()!
+	mut all_rows := [][]types.Value{}
+	mut all_ids := []i64{}
+	for located_row in located {
+		all_rows << located_row.values
+		all_ids << located_row.row_id
+	}
 	if stmt.kind == vql.IndexKind.btree {
-		table.sorted_indexes[stmt.name] = indexing.build_btree(stmt.name, stmt.table, stmt.column, 16, col_idx, table.rows, table.row_ids)
+		table.sorted_indexes[stmt.name] = indexing.build_btree(stmt.name, stmt.table, stmt.column, 16, col_idx, all_rows, all_ids)
 	} else {
-		table.indexes[stmt.name] = indexing.build(stmt.name, stmt.table, stmt.column, col_idx, table.rows, table.row_ids)
+		table.indexes[stmt.name] = indexing.build(stmt.name, stmt.table, stmt.column, col_idx, all_rows, all_ids)
 	}
 	table.version++
 	db.tables[stmt.table] = table
@@ -757,8 +749,11 @@ fn execute_statement(stmt vql.Statement, mut db Database, mut outcomes []QueryRe
 		return
 	}
 	if stmt is vql.DropTable {
-		get_table(db, stmt.table)!
+		dropped := get_table(db, stmt.table)!
 		db.tables.delete(stmt.table)
+		if dropped.row_store.path.len > 0 {
+			os.rm(dropped.row_store.path)!
+		}
 		return
 	}
 	if stmt is vql.TxBlock {

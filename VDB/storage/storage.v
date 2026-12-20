@@ -139,7 +139,7 @@ fn literal_for_value(value types.Value) vql.Literal {
 	}
 }
 
-fn serialize(db planner.Database) string {
+fn serialize(db planner.Database) !string {
 	mut names := db.tables.keys()
 	names.sort()
 	mut out := 'VDB3\n'
@@ -168,10 +168,11 @@ fn serialize(db planner.Database) string {
 			}
 			out += '${cline}\n'
 		}
-		out += 'NEXTID ${table.next_row_id}\n'
-		for ri, row in table.rows {
-			mut line := 'ROW ${table.row_ids[ri]}'
-			for value in row {
+		out += 'NEXTID ${table.row_store.next_row_id}\n'
+		located := planner.located_rows(table)!
+		for located_row in located {
+			mut line := 'ROW ${located_row.row_id}'
+			for value in located_row.values {
 				line += ' ${types.encode(value)}'
 			}
 			out += '${line}\n'
@@ -211,7 +212,7 @@ fn parse_count(text string) ?int {
 	return acc
 }
 
-fn parse_payload(payload string) !planner.Database {
+fn parse_payload(payload string, dir string) !planner.Database {
 	mut db := planner.new_database()
 	lines := payload.split('\n')
 	if lines.len == 0 || lines[0] != 'VDB3' {
@@ -468,15 +469,9 @@ fn parse_payload(payload string) !planner.Database {
 				indexes[spec.name] = indexing.build(spec.name, table_name, spec.column, spec_col_idx, rows, row_ids)
 			}
 		}
-		db.tables[table_name] = planner.Table{
-			name:           table_name
-			columns:        cols
-			rows:           rows
-			row_ids:        row_ids
-			next_row_id:    i64(next_id_count)
-			indexes:        indexes
-			sorted_indexes: sorted_indexes
-		}
+		table := planner.make_table(dir, table_name, cols, rows, row_ids, i64(next_id_count),
+			indexes, sorted_indexes)!
+		db.tables[table_name] = table
 	}
 	return db
 }
@@ -485,7 +480,7 @@ fn parse_payload(payload string) !planner.Database {
 // The payload is written to a temporary file with synchronous writes and then renamed over the snapshot.
 // A crash during the write leaves the previous snapshot intact.
 pub fn save(db planner.Database, dir string, wal_records_applied int) ! {
-	payload := serialize(db)
+	payload := serialize(db)!
 	payload_bytes := payload.bytes()
 	mut logical := []u8{}
 	for b in snapshot_magic.bytes() {
@@ -567,7 +562,8 @@ pub fn load_with_info(dir string) !LoadResult {
 	if fnv1a64(payload_bytes) != stored_checksum {
 		return error('corrupt snapshot: checksum mismatch')
 	}
-	db := parse_payload(payload_bytes.bytestr())!
+	mut db := parse_payload(payload_bytes.bytestr(), dir)!
+	db.dir = dir
 	stats := cache.stats()
 	return LoadResult{
 		db:                  db

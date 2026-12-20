@@ -1,6 +1,7 @@
 module storage
 
 import os
+import memory
 import planner
 import vql
 
@@ -50,11 +51,12 @@ fn test_save_load_roundtrip() {
 	assert info.db.tables.len == 1
 	table := info.db.tables['users'] or { panic('users table missing') }
 	assert table.columns.len == 4
-	assert table.rows.len == 2
-	assert table.rows[0][1].string_value == 'Ada Lovelace'
-	assert table.rows[0][3].float_value == 3.5
-	assert table.rows[1][1].string_value == ''
-	assert table.rows[1][2].bool_value == false
+	located := planner.located_rows(table) or { panic(err.msg()) }
+	assert located.len == 2
+	assert located[0].values[1].string_value == 'Ada Lovelace'
+	assert located[0].values[3].float_value == 3.5
+	assert located[1].values[1].string_value == ''
+	assert located[1].values[2].bool_value == false
 }
 
 fn test_load_missing_snapshot_is_empty() {
@@ -83,7 +85,7 @@ fn test_checksum_mismatch_rejected() {
 	seeded_db(dir)
 	path := os.join_path(dir, snapshot_filename)
 	mut data := os.read_bytes(path) or { panic(err.msg()) }
-	data[page_header_len + snapshot_header_len] = data[page_header_len + snapshot_header_len] ^ u8(0xff)
+	data[memory.page_header_len + snapshot_header_len] = data[memory.page_header_len + snapshot_header_len] ^ u8(0xff)
 	os.write_bytes(path, data) or { panic(err.msg()) }
 	assert load_err(dir).contains('checksum')
 }
@@ -214,6 +216,7 @@ fn test_multipage_snapshot_roundtrip() {
 	info := load_with_info(dir) or { panic(err.msg()) }
 	assert info.page_misses >= 2
 	table := info.db.tables['items'] or { panic('items table missing') }
-	assert table.rows.len == 200
-	assert table.rows[199][1].string_value == 'item-200-with-a-fairly-long-name'
+	located := planner.located_rows(table) or { panic(err.msg()) }
+	assert located.len == 200
+	assert located[199].values[1].string_value == 'item-200-with-a-fairly-long-name'
 }
