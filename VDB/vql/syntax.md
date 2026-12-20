@@ -48,8 +48,9 @@ Reserved uppercase words cannot be used as identifiers because they fail the ide
 
 The recognised namespaces are `TABLE`, `DATA`, `INDEX`, `TX`, and `STORAGE`.
 An instruction has the form `NAMESPACE.OPCODE`.
-`INDEX` and `STORAGE` instructions are reserved for later milestones.
-A Milestone 1 parser must reject `INDEX` and `STORAGE` instructions with an explicit reserved-namespace error.
+`STORAGE` instructions are reserved for later milestones.
+A parser must reject `STORAGE` instructions with an explicit reserved-namespace error.
+`INDEX` instructions are defined in the INDEX.CREATE and INDEX.DROP section below.
 An opcode that does not belong to its namespace is a parse error.
 
 ## Types and literals
@@ -196,6 +197,30 @@ An unclosed bracketed group is a parse error.
 Negation is not part of the Milestone 1 grammar.
 At least one comparison is required after `WHERE`.
 
+## INDEX.CREATE
+
+`INDEX.CREATE` is a single-line instruction.
+It has the form `INDEX.CREATE index_name ON table_name (column_name)/`.
+An index name is unique across the whole database.
+Only one index may exist for a given table and column.
+The parser accepts the syntax without knowing any table schema.
+Validation rejects a duplicate index name and an index on an unknown table or column.
+INDEX instructions are not allowed inside a transaction block in Milestone 1.
+
+```text
+INDEX.CREATE users_id ON users (id)/
+```
+
+## INDEX.DROP
+
+`INDEX.DROP` is a single-line instruction.
+It has the form `INDEX.DROP index_name/`.
+Validation rejects dropping an index name that does not exist.
+
+```text
+INDEX.DROP users_id/
+```
+
 ## TX blocks
 
 `TX.BEGIN/` opens a transaction block at zero indentation.
@@ -256,7 +281,7 @@ Validation does not execute any instruction.
 program        := instruction+
 instruction    := table_create | table_describe | table_drop
                   | data_insert | data_query | data_update | data_delete
-                  | tx_block
+                  | index_create | index_drop | tx_block
 table_create   := 'TABLE.CREATE' ident '/' column_def+ 'TABLE' '/'
 column_def     := ident '/' type '/' '/'
 table_describe := 'TABLE.DESCRIBE' ident '/'
@@ -272,6 +297,8 @@ where          := 'WHERE' condition
 condition      := factor (('AND' | 'OR') factor)*
 factor         := comparison | '(' condition ')'
 comparison     := ident '/' type '/' ('==' | '!=' | '<' | '>' | '<=' | '>=') literal
+index_create   := 'INDEX.CREATE' ident 'ON' ident '(' ident ')' '/'
+index_drop     := 'INDEX.DROP' ident '/'
 tx_block       := 'TX.BEGIN' '/' data_instruction+ tx_outcome 'TX' '/'
 tx_outcome     := 'TX.COMMIT' '/' | 'TX.ROLLBACK' '/'
 type           := 'i64' | 'str' | 'bool' | 'f64'

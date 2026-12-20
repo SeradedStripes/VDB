@@ -87,3 +87,18 @@ fn test_checksum_mismatch_rejected() {
 	os.write_bytes(path, data) or { panic(err.msg()) }
 	assert load_err(dir).contains('checksum')
 }
+
+fn test_index_definitions_persist() {
+	dir := fresh_dir('vdb_storage_index')
+	mut db := seeded_db(dir)
+	p := vql.parse('INDEX.CREATE users_score ON users (score)/') or { panic(err.msg()) }
+	planner.execute(mut db, p) or { panic(err.msg()) }
+	save(db, dir, 0) or { panic(err.msg()) }
+	loaded := load(dir) or { panic(err.msg()) }
+	q := vql.parse('DATA.QUERY name FROM users WHERE score /f64/ == 3.5/') or { panic(err.msg()) }
+	mut loaded_mut := loaded
+	out := planner.execute(mut loaded_mut, q) or { panic(err.msg()) }
+	assert out[0].used_index == true
+	assert out[0].rows.len == 1
+	assert out[0].rows[0][0].string_value == 'Ada Lovelace'
+}

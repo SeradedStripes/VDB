@@ -190,3 +190,28 @@ fn test_open_tolerates_compaction_window() {
 	assert names.len == 1
 	assert names[0] == 'Ada'
 }
+
+fn test_index_replayed_from_wal() {
+	dir := fresh_dir('vdb_recovery_index_replay')
+	mut db := planner.new_database()
+	mut wal_records := 0
+	input := prog([
+		'TABLE.CREATE users/',
+		'\tid /i64//',
+		'\tname /str//',
+		'TABLE/',
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'\tname /str/ = "Ada"/',
+		'DATA/',
+		'INDEX.CREATE users_id ON users (id)/',
+	])
+	wal_records = exec_persistent(mut db, dir, input, wal_records).wal_records
+	reopened := open(dir) or { panic(err.msg()) }
+	mut db2 := reopened.db
+	q := vql.parse('DATA.QUERY name FROM users WHERE id /i64/ == 1/') or { panic(err.msg()) }
+	out := planner.execute(mut db2, q) or { panic(err.msg()) }
+	assert out[0].used_index == true
+	assert out[0].rows.len == 1
+	assert out[0].rows[0][0].string_value == 'Ada'
+}

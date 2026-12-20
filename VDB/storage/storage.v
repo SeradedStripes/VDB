@@ -1,5 +1,6 @@
 module storage
 
+import indexing
 import os
 import planner
 import types
@@ -93,19 +94,26 @@ fn kind_for(t vql.ValType) types.Kind {
 fn serialize(db planner.Database) string {
 	mut names := db.tables.keys()
 	names.sort()
-	mut out := 'VDB1\n'
+	mut out := 'VDB2\n'
 	for name in names {
 		table := db.tables[name] or { continue }
 		out += 'TABLE ${name} ${table.columns.len}\n'
 		for col in table.columns {
 			out += 'COL ${col.name} ${syntax_type_name(col.typ)}\n'
 		}
-		for row in table.rows {
-			mut line := 'ROW'
+		out += 'NEXTID ${table.next_row_id}\n'
+		for ri, row in table.rows {
+			mut line := 'ROW ${table.row_ids[ri]}'
 			for value in row {
 				line += ' ${types.encode(value)}'
 			}
 			out += '${line}\n'
+		}
+		mut idx_names := table.indexes.keys()
+		idx_names.sort()
+		for idx_name in idx_names {
+			idx := table.indexes[idx_name] or { continue }
+			out += 'INDEX ${idx.name} ${idx.column}\n'
 		}
 		out += 'ENDTABLE\n'
 	}
@@ -133,9 +141,10 @@ fn parse_count(text string) ?int {
 fn parse_payload(payload string) !planner.Database {
 	mut db := planner.new_database()
 	lines := payload.split('\n')
-	if lines.len == 0 || lines[0] != 'VDB1' {
+	if lines.len == 0 || lines[0] != 'VDB2' {
 		return error('corrupt snapshot: bad payload header')
 	}
+	mut seen_index_names := []string{}
 	mut i := 1
 	for i < lines.len {
 		line := lines[i]
@@ -184,7 +193,23 @@ fn parse_payload(payload string) !planner.Database {
 			}
 			i++
 		}
+		if i >= lines.len {
+			return error('corrupt snapshot: truncated TABLE ${table_name}, missing NEXTID')
+		}
+		nparts := lines[i].split(' ')
+		if nparts.len != 2 || nparts[0] != 'NEXTID' {
+			return error('corrupt snapshot: expected NEXTID at line ${i + 1}')
+		}
+		next_id_count := parse_count(nparts[1]) or {
+			return error('corrupt snapshot: malformed NEXTID at line ${i + 1}')
+		}
+		if next_id_count < 1 {
+			return error('corrupt snapshot: NEXTID must be at least 1 in table ${table_name}')
+		}
+		i++
 		mut rows := [][]types.Value{}
+		mut row_ids := []i64{}
+		mut index_specs := []vql.CreateIndex{}
 		for {
 			if i >= lines.len {
 				return error('corrupt snapshot: truncated TABLE ${table_name}, missing ENDTABLE')
@@ -194,18 +219,58 @@ fn parse_payload(payload string) !planner.Database {
 				i++
 				break
 			}
+			if rline.starts_with('INDEX ') {
+				iparts := rline.split(' ')
+				if iparts.len != 3 {
+					return error('corrupt snapshot: malformed INDEX line ${i + 1}')
+				}
+				if iparts[1] in seen_index_names {
+					return error('corrupt snapshot: duplicate index ${iparts[1]}')
+				}
+				seen_index_names << iparts[1]
+				mut col_found := false
+				for existing_col in cols {
+					if existing_col.name == iparts[2] {
+						col_found = true
+					}
+				}
+				if !col_found {
+					return error('corrupt snapshot: index ${iparts[1]} references unknown column ${iparts[2]}')
+				}
+				index_specs << vql.CreateIndex{
+					name:   iparts[1]
+					table:  table_name
+					column: iparts[2]
+				}
+				i++
+				continue
+			}
 			if rline != 'ROW' && !rline.starts_with('ROW ') {
-				return error('corrupt snapshot: expected ROW or ENDTABLE at line ${i + 1}')
+				return error('corrupt snapshot: expected ROW, INDEX, or ENDTABLE at line ${i + 1}')
 			}
 			mut texts := []string{}
 			if rline.len > 4 {
 				texts = types.split_values(rline[4..])
 			}
-			if texts.len != cols.len {
+			if texts.len == 0 {
+				return error('corrupt snapshot: missing row id in table ${table_name}')
+			}
+			row_id_count := parse_count(texts[0]) or {
+				return error('corrupt snapshot: malformed row id in table ${table_name}')
+			}
+			if row_id_count < 1 {
+				return error('corrupt snapshot: row id must be at least 1 in table ${table_name}')
+			}
+			row_id := i64(row_id_count)
+			if row_id in row_ids {
+				return error('corrupt snapshot: duplicate row id ${row_id} in table ${table_name}')
+			}
+			value_texts := texts[1..].clone()
+			if value_texts.len != cols.len {
 				return error('corrupt snapshot: row width mismatch in table ${table_name}')
 			}
 			mut row := []types.Value{}
-			for vi, vtext in texts {
+			for vi, vtext in value_texts {
 				value := types.decode(vtext) or {
 					return error('corrupt snapshot: invalid value in table ${table_name}')
 				}
@@ -215,12 +280,35 @@ fn parse_payload(payload string) !planner.Database {
 				row << value
 			}
 			rows << row
+			row_ids << row_id
 			i++
 		}
+		mut max_row_id := i64(0)
+		for rid in row_ids {
+			if rid > max_row_id {
+				max_row_id = rid
+			}
+		}
+		if rows.len > 0 && i64(next_id_count) <= max_row_id {
+			return error('corrupt snapshot: NEXTID does not exceed row ids in table ${table_name}')
+		}
+		mut indexes := map[string]indexing.HashIndex{}
+		for spec in index_specs {
+			mut spec_col_idx := -1
+			for ci2, col in cols {
+				if col.name == spec.column {
+					spec_col_idx = ci2
+				}
+			}
+			indexes[spec.name] = indexing.build(spec.name, table_name, spec.column, spec_col_idx, rows, row_ids)
+		}
 		db.tables[table_name] = planner.Table{
-			name:    table_name
-			columns: cols
-			rows:    rows
+			name:        table_name
+			columns:     cols
+			rows:        rows
+			row_ids:     row_ids
+			next_row_id: i64(next_id_count)
+			indexes:     indexes
 		}
 	}
 	return db

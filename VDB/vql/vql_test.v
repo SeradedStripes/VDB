@@ -344,7 +344,6 @@ fn test_nested_tx_rejected() {
 }
 
 fn test_reserved_namespace_rejected() {
-	assert parse_err('INDEX.CREATE users/').contains('reserved')
 	assert parse_err('STORAGE.OPEN users/').contains('reserved')
 }
 
@@ -515,4 +514,37 @@ fn test_printer_float_formats() {
 	])
 	printed := program_to_vql(must_parse(input))
 	assert printed.contains('score /f64/ = 1.0/')
+}
+
+fn test_index_statements_parse_and_print() {
+	input := prog([
+		'INDEX.CREATE users_id ON users (id)/',
+		'INDEX.DROP users_id/',
+	])
+	p := must_parse(input)
+	assert p.statements.len == 2
+	if p.statements[0] is CreateIndex {
+		ci := p.statements[0] as CreateIndex
+		assert ci.name == 'users_id'
+		assert ci.table == 'users'
+		assert ci.column == 'id'
+	} else {
+		assert false
+	}
+	if p.statements[1] is DropIndex {
+		assert (p.statements[1] as DropIndex).name == 'users_id'
+	} else {
+		assert false
+	}
+	assert program_to_vql(p) == input
+}
+
+fn test_index_inside_tx_rejected() {
+	input := prog([
+		'TX.BEGIN/',
+		'\tINDEX.CREATE users_id ON users (id)/',
+		'\tTX.COMMIT/',
+		'TX/',
+	])
+	assert parse_err(input).contains('not allowed inside a TX block')
 }

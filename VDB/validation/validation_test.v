@@ -186,3 +186,32 @@ fn test_unknown_table_inside_tx_rejected() {
 	])
 	assert validate_err(input, users_catalog()).contains('unknown table ghosts')
 }
+
+fn test_validate_with_existing_indexes() {
+	catalog := users_catalog()
+	existing := [
+		vql.CreateIndex{
+			name:   'users_id'
+			table:  'users'
+			column: 'id'
+		},
+	]
+	p := vql.parse('INDEX.DROP users_id/') or { panic(err.msg()) }
+	validate_with_indexes(p, catalog, existing) or { panic(err.msg()) }
+	p2 := vql.parse('INDEX.CREATE other_id ON users (id)/') or { panic(err.msg()) }
+	validate_with_indexes(p2, catalog, existing) or {
+		assert err.msg().contains('already exists')
+		return
+	}
+	assert false
+}
+
+fn test_validate_drop_unknown_index() {
+	catalog := users_catalog()
+	p := vql.parse('INDEX.DROP nope/') or { panic(err.msg()) }
+	validate_with_indexes(p, catalog, []) or {
+		assert err.msg().contains('unknown index')
+		return
+	}
+	assert false
+}

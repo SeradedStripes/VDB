@@ -131,6 +131,21 @@ pub:
 	table string
 }
 
+// An INDEX.CREATE instruction.
+// The index name is unique across the whole database.
+pub struct CreateIndex {
+pub:
+	name   string
+	table  string
+	column string
+}
+
+// An INDEX.DROP instruction.
+pub struct DropIndex {
+pub:
+	name string
+}
+
 // The explicit outcome closing a transaction block body.
 pub enum TxOutcome {
 	commit
@@ -146,7 +161,16 @@ pub:
 }
 
 // Any statement the Milestone 1 grammar can produce.
-pub type Statement = CreateTable | Insert | Query | Update | Delete | Describe | DropTable | TxBlock
+pub type Statement = CreateTable
+	| Insert
+	| Query
+	| Update
+	| Delete
+	| Describe
+	| DropTable
+	| CreateIndex
+	| DropIndex
+	| TxBlock
 
 // A complete parsed program.
 pub struct Program {

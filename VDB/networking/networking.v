@@ -146,6 +146,13 @@ fn (mut s Server) handle_request(text string) string {
 		return protocol.encode_error(err.msg())
 	}
 	s.record_request(text, false, elapsed_us(start))
+	for outcome in outcomes {
+		if outcome.used_index {
+			s.metrics.inc_counter('index_lookups_total', 1)
+		} else {
+			s.metrics.inc_counter('scans_total', 1)
+		}
+	}
 	compacted := lifecycle.compact_if_needed(mut s.session, s.policy) or {
 		s.logger.warn('compaction failed', logging.str_field('error', err.msg()))
 		false

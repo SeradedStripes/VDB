@@ -265,3 +265,96 @@ fn test_create_existing_table_rejected() {
 	input := prog(['TABLE.CREATE users/', '\tid /i64//', 'TABLE/'])
 	assert exec_err(mut db, input).contains('already exists')
 }
+
+fn test_index_equality_lookup() {
+	mut db := new_database()
+	seed_three(mut db)
+	_ = exec(mut db, 'INDEX.CREATE users_age ON users (age)/')
+	out := exec(mut db, 'DATA.QUERY name FROM users WHERE age /i64/ == 44/')
+	assert out[0].used_index == true
+	assert out[0].rows.len == 1
+	assert out[0].rows[0][0].string_value == 'Cy'
+	out2 := exec(mut db, 'DATA.QUERY name FROM users WHERE age /i64/ > 40/')
+	assert out2[0].used_index == false
+	assert out2[0].rows.len == 1
+}
+
+fn test_index_and_condition_filters_candidates() {
+	mut db := new_database()
+	seed_three(mut db)
+	_ = exec(mut db, 'INDEX.CREATE users_age ON users (age)/')
+	out := exec(mut db, 'DATA.QUERY name FROM users WHERE age /i64/ == 44 AND active /bool/ == false/')
+	assert out[0].used_index == true
+	assert out[0].rows.len == 0
+	out2 := exec(mut db, 'DATA.QUERY name FROM users WHERE age /i64/ == 44 AND active /bool/ == true/')
+	assert out2[0].used_index == true
+	assert out2[0].rows.len == 1
+}
+
+fn test_index_or_condition_scans() {
+	mut db := new_database()
+	seed_three(mut db)
+	_ = exec(mut db, 'INDEX.CREATE users_age ON users (age)/')
+	out := exec(mut db, 'DATA.QUERY name FROM users WHERE (age /i64/ == 44 OR id /i64/ == 1)/')
+	assert out[0].used_index == false
+	assert out[0].rows.len == 2
+}
+
+fn test_index_update_maintenance() {
+	mut db := new_database()
+	seed_three(mut db)
+	_ = exec(mut db, 'INDEX.CREATE users_age ON users (age)/')
+	_ = exec(mut db, 'DATA.UPDATE users SET age /i64/ = 45 WHERE id /i64/ == 3/')
+	out := exec(mut db, 'DATA.QUERY name FROM users WHERE age /i64/ == 44/')
+	assert out[0].used_index == true
+	assert out[0].rows.len == 0
+	out2 := exec(mut db, 'DATA.QUERY name FROM users WHERE age /i64/ == 45/')
+	assert out2[0].rows.len == 1
+	assert out2[0].rows[0][0].string_value == 'Cy'
+}
+
+fn test_index_delete_maintenance() {
+	mut db := new_database()
+	seed_three(mut db)
+	_ = exec(mut db, 'INDEX.CREATE users_age ON users (age)/')
+	_ = exec(mut db, 'DATA.DELETE FROM users WHERE id /i64/ == 3/')
+	out := exec(mut db, 'DATA.QUERY name FROM users WHERE age /i64/ == 44/')
+	assert out[0].used_index == true
+	assert out[0].rows.len == 0
+}
+
+fn test_index_creation_errors() {
+	mut db := new_database()
+	seed_three(mut db)
+	_ = exec(mut db, 'INDEX.CREATE users_age ON users (age)/')
+	assert exec_err(mut db, 'INDEX.CREATE users_age ON users (id)/').contains('already exists')
+	assert exec_err(mut db, 'INDEX.CREATE other_age ON users (age)/').contains('already exists')
+	assert exec_err(mut db, 'INDEX.CREATE bad_idx ON users (nope)/').contains('unknown column')
+	assert exec_err(mut db, 'INDEX.CREATE bad_idx ON ghosts (id)/').contains('unknown table')
+	assert exec_err(mut db, 'INDEX.DROP nope_idx/').contains('unknown index')
+	_ = exec(mut db, 'INDEX.DROP users_age/')
+	assert exec_err(mut db, 'INDEX.DROP users_age/').contains('unknown index')
+}
+
+fn test_index_tx_rollback() {
+	mut db := new_database()
+	seed_three(mut db)
+	_ = exec(mut db, 'INDEX.CREATE users_age ON users (age)/')
+	input := prog([
+		'TX.BEGIN/',
+		'\tDATA.INSERT INTO users/',
+		'\t\tid /i64/ = 4/',
+		'\t\tname /str/ = "Di"/',
+		'\t\tage /i64/ = 44/',
+		'\t\tactive /bool/ = true/',
+		'\t\tscore /f64/ = 2.5/',
+		'\tDATA/',
+		'\tTX.ROLLBACK/',
+		'TX/',
+	])
+	_ = exec(mut db, input)
+	out := exec(mut db, 'DATA.QUERY name FROM users WHERE age /i64/ == 44/')
+	assert out[0].used_index == true
+	assert out[0].rows.len == 1
+	assert out[0].rows[0][0].string_value == 'Cy'
+}

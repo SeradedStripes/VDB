@@ -127,6 +127,12 @@ fn statement_lines(stmt Statement, indent int) []string {
 	if stmt is DropTable {
 		return ['${prefix}TABLE.DROP ${stmt.table} CONFIRM/']
 	}
+	if stmt is CreateIndex {
+		return ['${prefix}INDEX.CREATE ${stmt.name} ON ${stmt.table} (${stmt.column})/']
+	}
+	if stmt is DropIndex {
+		return ['${prefix}INDEX.DROP ${stmt.name}/']
+	}
 	if stmt is TxBlock {
 		mut lines := ['${prefix}TX.BEGIN/']
 		for inner in stmt.statements {

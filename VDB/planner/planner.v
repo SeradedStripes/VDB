@@ -1,5 +1,6 @@
 module planner
 
+import indexing
 import types
 import validation
 import vql
@@ -10,7 +11,10 @@ pub:
 	name    string
 	columns []vql.ColumnDef
 pub mut:
-	rows [][]types.Value
+	rows        [][]types.Value
+	row_ids     []i64
+	next_row_id i64
+	indexes     map[string]indexing.HashIndex
 }
 
 // An in-memory database holding named tables.
@@ -22,8 +26,9 @@ pub mut:
 // The resolved result of one DATA.QUERY statement.
 pub struct QueryResult {
 pub:
-	columns []string
-	rows    [][]types.Value
+	columns    []string
+	rows       [][]types.Value
+	used_index bool
 }
 
 // Creates an empty in-memory database.
@@ -40,15 +45,80 @@ fn clone_database(db Database) Database {
 		for row in table.rows {
 			rows << row.clone()
 		}
+		mut indexes := map[string]indexing.HashIndex{}
+		for idx_name, idx in table.indexes {
+			indexes[idx_name] = idx.clone()
+		}
 		tables[name] = Table{
-			name:    table.name
-			columns: table.columns
-			rows:    rows
+			name:        table.name
+			columns:     table.columns
+			rows:        rows
+			row_ids:     table.row_ids.clone()
+			next_row_id: table.next_row_id
+			indexes:     indexes
 		}
 	}
 	return Database{
 		tables: tables
 	}
+}
+
+// Returns the index definitions currently installed across all tables.
+pub fn index_specs(db Database) []vql.CreateIndex {
+	mut specs := []vql.CreateIndex{}
+	for table in db.tables.values() {
+		for idx in table.indexes.values() {
+			specs << vql.CreateIndex{
+				name:   idx.name
+				table:  idx.table
+				column: idx.column
+			}
+		}
+	}
+	return specs
+}
+
+fn find_index_name_for_column(table Table, column string) string {
+	for idx_name, idx in table.indexes {
+		if idx.column == column {
+			return idx_name
+		}
+	}
+	return ''
+}
+
+fn index_exists(db Database, name string) bool {
+	for table in db.tables.values() {
+		if name in table.indexes {
+			return true
+		}
+	}
+	return false
+}
+
+fn row_position(table Table, row_id i64) int {
+	for idx, id in table.row_ids {
+		if id == row_id {
+			return idx
+		}
+	}
+	return -1
+}
+
+fn indexable_equality(table Table, cond vql.Condition) ?vql.Comparison {
+	for join in cond.joins {
+		if join != vql.LogicOp.and_op {
+			return none
+		}
+	}
+	for node in cond.nodes {
+		if node is vql.Comparison && node.op == vql.CmpOp.eq {
+			if find_index_name_for_column(table, node.column).len > 0 {
+				return node
+			}
+		}
+	}
+	return none
 }
 
 fn catalog_of(db Database) map[string][]vql.ColumnDef {
@@ -228,9 +298,12 @@ fn execute_create(stmt vql.CreateTable, mut db Database) ! {
 		return error('table ${stmt.table} already exists')
 	}
 	db.tables[stmt.table] = Table{
-		name:    stmt.table
-		columns: stmt.columns
-		rows:    [][]types.Value{}
+		name:        stmt.table
+		columns:     stmt.columns
+		rows:        [][]types.Value{}
+		row_ids:     []i64{}
+		next_row_id: i64(1)
+		indexes:     map[string]indexing.HashIndex{}
 	}
 }
 
@@ -246,6 +319,17 @@ fn execute_insert(stmt vql.Insert, mut db Database) ! {
 			return error('unknown column ${assign.column} in table ${stmt.table}')
 		}
 		row[idx] = value_for_assign(assign, table.columns, stmt.table)!
+	}
+	row_id := table.next_row_id
+	table.next_row_id++
+	table.row_ids << row_id
+	for idx_name in table.indexes.keys() {
+		mut idx := table.indexes[idx_name] or { continue }
+		col_idx := column_index(table.columns, idx.column)
+		if col_idx >= 0 {
+			idx.add(row_id, row[col_idx])
+			table.indexes[idx_name] = idx
+		}
 	}
 	table.rows << row
 	db.tables[stmt.table] = table
@@ -266,8 +350,31 @@ fn execute_query(stmt vql.Query, db Database, mut outcomes []QueryResult) ! {
 			resolved << col_name
 		}
 	}
+	mut positions := []int{}
+	mut used_index := false
+	if cond := stmt.cond {
+		if eq_cmp := indexable_equality(table, cond) {
+			idx_name := find_index_name_for_column(table, eq_cmp.column)
+			mut idx := table.indexes[idx_name] or { indexing.new_hash_index(idx_name, stmt.table, eq_cmp.column) }
+			mut candidate_ids := idx.lookup(literal_to_value(eq_cmp.value))
+			candidate_ids.sort()
+			used_index = true
+			for candidate_id in candidate_ids {
+				pos := row_position(table, candidate_id)
+				if pos >= 0 {
+					positions << pos
+				}
+			}
+		}
+	}
+	if !used_index {
+		for ri := 0; ri < table.rows.len; ri++ {
+			positions << ri
+		}
+	}
 	mut out_rows := [][]types.Value{}
-	for row in table.rows {
+	for pos in positions {
+		row := table.rows[pos]
 		mut include := true
 		if cond := stmt.cond {
 			include = eval_condition(cond, table.columns, row, stmt.table)!
@@ -283,24 +390,47 @@ fn execute_query(stmt vql.Query, db Database, mut outcomes []QueryResult) ! {
 		out_rows << projected
 	}
 	outcomes << QueryResult{
-		columns: resolved
-		rows:    out_rows
+		columns:    resolved
+		rows:       out_rows
+		used_index: used_index
 	}
 }
 
 fn execute_update(stmt vql.Update, mut db Database) ! {
 	mut table := get_table(db, stmt.table)!
+	mut target_idxs := []int{}
+	mut target_values := []types.Value{}
+	for assign in stmt.assignments {
+		idx := column_index(table.columns, assign.column)
+		if idx < 0 {
+			return error('unknown column ${assign.column} in table ${stmt.table}')
+		}
+		value := value_for_assign(assign, table.columns, stmt.table)!
+		target_idxs << idx
+		target_values << value
+	}
 	for ri := 0; ri < table.rows.len; ri++ {
 		if !eval_condition(stmt.cond, table.columns, table.rows[ri], stmt.table)! {
 			continue
 		}
-		for assign in stmt.assignments {
-			idx := column_index(table.columns, assign.column)
-			if idx < 0 {
-				return error('unknown column ${assign.column} in table ${stmt.table}')
+		for idx_name in table.indexes.keys() {
+			mut idx := table.indexes[idx_name] or { continue }
+			col_idx := column_index(table.columns, idx.column)
+			if col_idx >= 0 && ri < table.row_ids.len {
+				idx.remove(table.row_ids[ri], table.rows[ri][col_idx])
+				table.indexes[idx_name] = idx
 			}
-			value := value_for_assign(assign, table.columns, stmt.table)!
-			table.rows[ri][idx] = value
+		}
+		for ti, target_idx in target_idxs {
+			table.rows[ri][target_idx] = target_values[ti]
+		}
+		for idx_name in table.indexes.keys() {
+			mut idx := table.indexes[idx_name] or { continue }
+			col_idx := column_index(table.columns, idx.column)
+			if col_idx >= 0 && ri < table.row_ids.len {
+				idx.add(table.row_ids[ri], table.rows[ri][col_idx])
+				table.indexes[idx_name] = idx
+			}
 		}
 	}
 	db.tables[stmt.table] = table
@@ -309,13 +439,55 @@ fn execute_update(stmt vql.Update, mut db Database) ! {
 fn execute_delete(stmt vql.Delete, mut db Database) ! {
 	mut table := get_table(db, stmt.table)!
 	mut kept := [][]types.Value{}
-	for row in table.rows {
+	mut kept_ids := []i64{}
+	for ri, row in table.rows {
 		if !eval_condition(stmt.cond, table.columns, row, stmt.table)! {
 			kept << row
+			if ri < table.row_ids.len {
+				kept_ids << table.row_ids[ri]
+			}
+		} else {
+			for idx_name in table.indexes.keys() {
+				mut idx := table.indexes[idx_name] or { continue }
+				col_idx := column_index(table.columns, idx.column)
+				if col_idx >= 0 && ri < table.row_ids.len {
+					idx.remove(table.row_ids[ri], row[col_idx])
+					table.indexes[idx_name] = idx
+				}
+			}
 		}
 	}
 	table.rows = kept
+	table.row_ids = kept_ids
 	db.tables[stmt.table] = table
+}
+
+fn execute_create_index(stmt vql.CreateIndex, mut db Database) ! {
+	mut table := get_table(db, stmt.table)!
+	col_idx := column_index(table.columns, stmt.column)
+	if col_idx < 0 {
+		return error('unknown column ${stmt.column} in table ${stmt.table}')
+	}
+	if index_exists(db, stmt.name) {
+		return error('index ${stmt.name} already exists')
+	}
+	if find_index_name_for_column(table, stmt.column).len > 0 {
+		return error('index already exists for table ${stmt.table} column ${stmt.column}')
+	}
+	table.indexes[stmt.name] = indexing.build(stmt.name, stmt.table, stmt.column, col_idx, table.rows, table.row_ids)
+	db.tables[stmt.table] = table
+}
+
+fn execute_drop_index(stmt vql.DropIndex, mut db Database) ! {
+	for table_name in db.tables.keys() {
+		mut table := db.tables[table_name] or { continue }
+		if stmt.name in table.indexes {
+			table.indexes.delete(stmt.name)
+			db.tables[table_name] = table
+			return
+		}
+	}
+	return error('unknown index ${stmt.name}')
 }
 
 fn execute_statement(stmt vql.Statement, mut db Database, mut outcomes []QueryResult) ! {
@@ -341,6 +513,14 @@ fn execute_statement(stmt vql.Statement, mut db Database, mut outcomes []QueryRe
 	}
 	if stmt is vql.Describe {
 		get_table(db, stmt.table)!
+		return
+	}
+	if stmt is vql.CreateIndex {
+		execute_create_index(stmt, mut db)!
+		return
+	}
+	if stmt is vql.DropIndex {
+		execute_drop_index(stmt, mut db)!
 		return
 	}
 	if stmt is vql.DropTable {
@@ -370,7 +550,7 @@ fn execute_statement(stmt vql.Statement, mut db Database, mut outcomes []QueryRe
 // DESCRIBE produces no outcome in this milestone.
 // A transaction block runs against a snapshot and restores it on rollback or on a runtime error.
 pub fn execute(mut db Database, program vql.Program) ![]QueryResult {
-	validation.validate(program, catalog_of(db))!
+	validation.validate_with_indexes(program, catalog_of(db), index_specs(db))!
 	mut outcomes := []QueryResult{}
 	for stmt in program.statements {
 		execute_statement(stmt, mut db, mut outcomes)!

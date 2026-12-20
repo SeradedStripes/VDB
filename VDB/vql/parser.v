@@ -309,13 +309,13 @@ fn header_parts(line SourceLine) (string, string) {
 }
 
 fn check_namespace(ns string, line SourceLine) ! {
-	if ns == 'TABLE' || ns == 'DATA' || ns == 'TX' {
+	if ns == 'TABLE' || ns == 'DATA' || ns == 'INDEX' || ns == 'TX' {
 		return
 	}
-	if ns == 'INDEX' || ns == 'STORAGE' {
+	if ns == 'STORAGE' {
 		return error('line ${line.num}: namespace ${ns} is reserved and not available in Milestone 1')
 	}
-	return error('line ${line.num}: unknown namespace ${ns}, expected TABLE, DATA, or TX')
+	return error('line ${line.num}: unknown namespace ${ns}, expected TABLE, DATA, INDEX, or TX')
 }
 
 struct Parser {
@@ -560,6 +560,39 @@ fn (mut p Parser) parse_drop_line(line SourceLine) !Statement {
 	})
 }
 
+fn (mut p Parser) parse_index_create_line(line SourceLine) !Statement {
+	mut c := p.make_cursor(line)
+	c.expect_word('INDEX')!
+	c.expect_kind(.dot, "'.'")!
+	c.expect_word('CREATE')!
+	name := c.expect_ident()!
+	c.expect_word('ON')!
+	table := c.expect_ident()!
+	c.expect_kind(.lparen, "'(' before column name")!
+	column := c.expect_ident()!
+	c.expect_kind(.rparen, "')' after column name")!
+	c.expect_kind(.slash, "'/' terminator")!
+	c.expect_end()!
+	return Statement(CreateIndex{
+		name:   name
+		table:  table
+		column: column
+	})
+}
+
+fn (mut p Parser) parse_index_drop_line(line SourceLine) !Statement {
+	mut c := p.make_cursor(line)
+	c.expect_word('INDEX')!
+	c.expect_kind(.dot, "'.'")!
+	c.expect_word('DROP')!
+	name := c.expect_ident()!
+	c.expect_kind(.slash, "'/' terminator")!
+	c.expect_end()!
+	return Statement(DropIndex{
+		name: name
+	})
+}
+
 fn (mut p Parser) parse_data_instruction(base int) !Statement {
 	line := p.lines[p.pos]
 	if line.indent != base {
@@ -572,6 +605,9 @@ fn (mut p Parser) parse_data_instruction(base int) !Statement {
 	check_namespace(ns, line)!
 	if ns == 'TABLE' {
 		return error('line ${line.num}: TABLE instructions are not allowed inside a TX block in Milestone 1')
+	}
+	if ns == 'INDEX' {
+		return error('line ${line.num}: INDEX instructions are not allowed inside a TX block in Milestone 1')
 	}
 	if ns == 'TX' {
 		return error('line ${line.num}: nested TX blocks are not allowed')
@@ -694,6 +730,19 @@ fn (mut p Parser) parse_top_instruction() !Statement {
 	}
 	if ns == 'DATA' {
 		return p.parse_data_instruction(0)
+	}
+	if ns == 'INDEX' {
+		if op == 'CREATE' {
+			stmt := p.parse_index_create_line(line)!
+			p.pos++
+			return stmt
+		}
+		if op == 'DROP' {
+			stmt := p.parse_index_drop_line(line)!
+			p.pos++
+			return stmt
+		}
+		return error('line ${line.num}: unknown INDEX opcode ${op}, expected CREATE or DROP')
 	}
 	if op == 'BEGIN' {
 		return p.parse_tx_block(0)

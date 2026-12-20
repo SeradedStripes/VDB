@@ -76,7 +76,7 @@ fn validate_condition(cond vql.Condition, schema []vql.ColumnDef, table string) 
 	}
 }
 
-fn validate_statement(stmt vql.Statement, mut catalog map[string][]vql.ColumnDef) ! {
+fn validate_statement(stmt vql.Statement, mut catalog map[string][]vql.ColumnDef, mut indexes []vql.CreateIndex) ! {
 	if stmt is vql.CreateTable {
 		if stmt.table in catalog {
 			return error('table ${stmt.table} already exists')
@@ -129,11 +129,50 @@ fn validate_statement(stmt vql.Statement, mut catalog map[string][]vql.ColumnDef
 	if stmt is vql.DropTable {
 		require_table(catalog, stmt.table)!
 		catalog.delete(stmt.table)
+		mut kept_indexes := []vql.CreateIndex{}
+		for existing in indexes {
+			if existing.table != stmt.table {
+				kept_indexes << existing
+			}
+		}
+		indexes = kept_indexes.clone()
+		return
+	}
+	if stmt is vql.CreateIndex {
+		schema := require_table(catalog, stmt.table)!
+		find_column(schema, stmt.column) or {
+			return error('unknown column ${stmt.column} in table ${stmt.table}')
+		}
+		for existing in indexes {
+			if existing.name == stmt.name {
+				return error('index ${stmt.name} already exists')
+			}
+			if existing.table == stmt.table && existing.column == stmt.column {
+				return error('index already exists for table ${stmt.table} column ${stmt.column}')
+			}
+		}
+		indexes << stmt
+		return
+	}
+	if stmt is vql.DropIndex {
+		mut found := false
+		mut kept_indexes := []vql.CreateIndex{}
+		for existing in indexes {
+			if existing.name == stmt.name {
+				found = true
+			} else {
+				kept_indexes << existing
+			}
+		}
+		if !found {
+			return error('unknown index ${stmt.name}')
+		}
+		indexes = kept_indexes.clone()
 		return
 	}
 	if stmt is vql.TxBlock {
 		for inner in stmt.statements {
-			validate_statement(inner, mut catalog)!
+			validate_statement(inner, mut catalog, mut indexes)!
 		}
 		return
 	}
@@ -145,11 +184,19 @@ fn validate_statement(stmt vql.Statement, mut catalog map[string][]vql.ColumnDef
 // Duplicate assignments and columns are parse errors and are not rechecked here.
 // Create and drop statements update the working catalog in program order.
 pub fn validate(program vql.Program, catalog map[string][]vql.ColumnDef) ! {
+	return validate_with_indexes(program, catalog, []vql.CreateIndex{})
+}
+
+// Validates a program against a table catalog and a set of existing index definitions.
+// Index names must be unique across the database.
+// Only one index may exist for a given table and column.
+pub fn validate_with_indexes(program vql.Program, catalog map[string][]vql.ColumnDef, existing_indexes []vql.CreateIndex) ! {
 	mut working := map[string][]vql.ColumnDef{}
 	for name, cols in catalog {
 		working[name] = cols
 	}
+	mut working_indexes := existing_indexes.clone()
 	for stmt in program.statements {
-		validate_statement(stmt, mut working)!
+		validate_statement(stmt, mut working, mut working_indexes)!
 	}
 }

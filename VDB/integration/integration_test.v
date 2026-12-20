@@ -173,3 +173,77 @@ fn test_model_based_operations_survive_reopen() {
 	assert_model(mut reopened, model)
 	lifecycle.close(mut reopened) or { panic(err.msg()) }
 }
+
+fn test_index_equivalence() {
+	dir := fresh_dir('vdb_integration_index')
+	mut s := lifecycle.open(dir) or { panic(err.msg()) }
+	_ = lifecycle.execute_text(mut s, prog([
+		'TABLE.CREATE users/',
+		'\tid /i64//',
+		'\tname /str//',
+		'\tage /i64//',
+		'\tactive /bool//',
+		'\tscore /f64//',
+		'TABLE/',
+	])) or { panic(err.msg()) }
+	mut model := []ModelRow{}
+	for id := i64(1); id <= 30; id++ {
+		age := (id * 37) % 90
+		active := id % 2 == 0
+		active_text := if active { 'true' } else { 'false' }
+		_ = lifecycle.execute_text(mut s, prog([
+			'DATA.INSERT INTO users/',
+			'\tid /i64/ = ${id}/',
+			'\tname /str/ = "u${id}"/',
+			'\tage /i64/ = ${age}/',
+			'\tactive /bool/ = ${active_text}/',
+			'\tscore /f64/ = 1.5/',
+			'DATA/',
+		])) or { panic(err.msg()) }
+		model << ModelRow{
+			id:     id
+			name:   'u${id}'
+			age:    age
+			active: active
+			score:  1.5
+		}
+	}
+	_ = lifecycle.execute_text(mut s, 'INDEX.CREATE users_age ON users (age)/') or { panic(err.msg()) }
+	for probe_age := i64(0); probe_age < 90; probe_age += 7 {
+		out := lifecycle.execute_text(mut s, 'DATA.QUERY ALL FROM users WHERE age /i64/ == ${probe_age}/') or { panic(err.msg()) }
+		assert out[0].used_index == true
+		mut expected := []ModelRow{}
+		for row in model {
+			if row.age == probe_age {
+				expected << row
+			}
+		}
+		assert_rows_match(out[0], expected)
+	}
+	_ = lifecycle.execute_text(mut s, 'DATA.UPDATE users SET age /i64/ = 44 WHERE id /i64/ == 5/') or { panic(err.msg()) }
+	for idx := 0; idx < model.len; idx++ {
+		if model[idx].id == 5 {
+			model[idx].age = 44
+		}
+	}
+	_ = lifecycle.execute_text(mut s, 'DATA.DELETE FROM users WHERE id /i64/ == 6/') or { panic(err.msg()) }
+	mut kept := []ModelRow{}
+	for row in model {
+		if row.id != 6 {
+			kept << row
+		}
+	}
+	model = kept.clone()
+	lifecycle.close(mut s) or { panic(err.msg()) }
+	mut reopened := lifecycle.open(dir) or { panic(err.msg()) }
+	out := lifecycle.execute_text(mut reopened, 'DATA.QUERY ALL FROM users WHERE age /i64/ == 44/') or { panic(err.msg()) }
+	assert out[0].used_index == true
+	mut expected := []ModelRow{}
+	for row in model {
+		if row.age == 44 {
+			expected << row
+		}
+	}
+	assert_rows_match(out[0], expected)
+	lifecycle.close(mut reopened) or { panic(err.msg()) }
+}

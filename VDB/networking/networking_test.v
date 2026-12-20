@@ -318,3 +318,15 @@ fn test_metrics_recorded_for_requests() {
 	assert s.diagnostics_text().contains('requests_total=3')
 	close(mut s) or { panic(err.msg()) }
 }
+
+fn test_metrics_index_vs_scan() {
+	dir := fresh_dir('vdb_networking_index_metrics')
+	mut s := new_server('127.0.0.1:0', dir, 'test-password-16') or { panic(err.msg()) }
+	_ = s.handle_request(create_and_insert())
+	_ = s.handle_request('INDEX.CREATE users_id ON users (id)/')
+	_ = s.handle_request('DATA.QUERY name FROM users WHERE id /i64/ == 1/')
+	_ = s.handle_request('DATA.QUERY name FROM users WHERE id /i64/ > 0/')
+	assert s.metrics.counter('index_lookups_total') == 1
+	assert s.metrics.counter('scans_total') == 1
+	close(mut s) or { panic(err.msg()) }
+}

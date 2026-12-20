@@ -76,7 +76,7 @@ pub fn open(dir string) !OpenResult {
 // A transaction block is logged as one record before the block is applied.
 // The result carries the updated WAL record count for the caller to thread through later calls.
 pub fn execute(mut db planner.Database, dir string, program vql.Program, wal_records int) !ExecResult {
-	validation.validate(program, catalog_of(db))!
+	validation.validate_with_indexes(program, catalog_of(db), planner.index_specs(db))!
 	mut outcomes := []planner.QueryResult{}
 	mut count := wal_records
 	for stmt in program.statements {
