@@ -61,6 +61,11 @@ fn node_text(node CondNode) string {
 	return ''
 }
 
+// Serializes a condition to canonical VQL text.
+pub fn condition_to_vql(cond Condition) string {
+	return condition_text(cond)
+}
+
 fn condition_text(cond Condition) string {
 	mut out := ''
 	for idx, node in cond.nodes {
@@ -101,6 +106,9 @@ fn statement_lines(stmt Statement, indent int) []string {
 			if col.has_default {
 				default_lit := col.default_value or { Literal{ typ: col.typ } }
 				cline += ' DEFAULT ${literal_text(default_lit)}'
+			}
+			for check in col.checks {
+				cline += ' CHECK ${condition_text(check)}'
 			}
 			cline += '/'
 			lines << cline

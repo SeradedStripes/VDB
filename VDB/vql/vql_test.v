@@ -604,3 +604,27 @@ fn test_duplicate_constraint_rejected() {
 	])
 	assert parse_err(input).contains('duplicate UNIQUE')
 }
+
+fn test_check_constraint_parses_and_prints() {
+	input := prog([
+		'TABLE.CREATE users/',
+		'\tid /i64/ PRIMARY KEY NOT NULL/',
+		'\tage /i64/ NOT NULL DEFAULT 18 CHECK age /i64/ >= 0 AND age /i64/ < 150/',
+		'TABLE/',
+	])
+	p := must_parse(input)
+	create := as_create(p.statements[0])
+	assert create.columns[1].checks.len == 1
+	assert create.columns[1].checks[0].nodes.len == 2
+	assert create.columns[1].checks[0].joins[0] == LogicOp.and_op
+	assert program_to_vql(p) == input
+}
+
+fn test_empty_check_rejected() {
+	input := prog([
+		'TABLE.CREATE t/',
+		'\tage /i64/ CHECK/',
+		'TABLE/',
+	])
+	assert parse_err(input).contains('lowercase identifier')
+}

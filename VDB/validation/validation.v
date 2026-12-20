@@ -97,6 +97,9 @@ fn validate_statement(stmt vql.Statement, mut catalog map[string][]vql.ColumnDef
 					return error('type mismatch for column ${col.name} in table ${stmt.table}: expected ${type_name(col.typ)}, found ${type_name(lit.typ)}')
 				}
 			}
+			for check in col.checks {
+				validate_condition(check, stmt.columns, stmt.table)!
+			}
 		}
 		if primary_count > 1 {
 			return error('multiple primary keys in table ${stmt.table}')

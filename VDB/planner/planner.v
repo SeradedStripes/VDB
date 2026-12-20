@@ -386,6 +386,16 @@ fn check_unique(table Table, candidate []types.Value, exclude_pos int) ! {
 	}
 }
 
+fn check_constraints(table Table, candidate []types.Value) ! {
+	for col in table.columns {
+		for check in col.checks {
+			if !eval_condition(check, table.columns, candidate, table.name)! {
+				return error('check constraint violated for column ${col.name} in table ${table.name}')
+			}
+		}
+	}
+}
+
 fn cmp_i64(a i64, b i64) int {
 	if a < b {
 		return -1
@@ -523,6 +533,7 @@ fn execute_insert(stmt vql.Insert, mut db Database) ! {
 		}
 	}
 	check_unique(table, row, -1)!
+	check_constraints(table, row)!
 	row_id := table.next_row_id
 	table.next_row_id++
 	table.row_ids << row_id
@@ -634,6 +645,7 @@ fn execute_update(stmt vql.Update, mut db Database) ! {
 			candidate[target_idx] = target_values[ti]
 		}
 		check_unique(table, candidate, ri)!
+		check_constraints(table, candidate)!
 		if ri < table.row_ids.len {
 			index_remove_all(mut table, table.row_ids[ri], table.rows[ri])
 		}

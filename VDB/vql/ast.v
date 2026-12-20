@@ -32,6 +32,7 @@ pub mut:
 	nullable      bool
 	has_default   bool
 	default_value ?Literal
+	checks        []Condition
 }
 
 // A named assignment with an explicit type and a matching literal.

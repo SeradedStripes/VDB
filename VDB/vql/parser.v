@@ -420,6 +420,10 @@ fn (mut p Parser) parse_create_block(base int) !Statement {
 				c.next_tok()!
 				col.nullable = true
 				seen_null = true
+			} else if word == 'CHECK' {
+				c.next_tok()!
+				check_cond := c.parse_condition()!
+				col.checks << check_cond
 			} else if word == 'DEFAULT' {
 				if seen_default {
 					return error('line ${line.num}: duplicate DEFAULT constraint on column ${name}')
@@ -824,6 +828,28 @@ fn (mut p Parser) parse_top_instruction() !Statement {
 		return error('line ${line.num}: TX.${op} is only allowed inside a TX block')
 	}
 	return error('line ${line.num}: unknown TX opcode ${op}, expected BEGIN')
+}
+
+// Parses condition text into a Condition AST.
+// The text must contain exactly one condition and nothing else.
+pub fn parse_condition_text(text string) !Condition {
+	tokens := tokenize(text)!
+	mut toks := []Token{}
+	for tok in tokens {
+		if tok.kind != .eof {
+			toks << tok
+		}
+	}
+	mut c := Cursor{
+		toks: toks
+		pos:  0
+		num:  1
+	}
+	cond := c.parse_condition()!
+	if c.pos < toks.len {
+		return error('line 1: trailing tokens in condition')
+	}
+	return cond
 }
 
 // Parses a complete VQL program into a Program AST.

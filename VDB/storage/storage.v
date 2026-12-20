@@ -161,6 +161,9 @@ fn serialize(db planner.Database) string {
 				default_lit := col.default_value or { vql.Literal{ typ: col.typ } }
 				cline += ' DEFAULT ${encode_literal(default_lit)}'
 			}
+			for check in col.checks {
+				cline += ' CHECK ${types.encode(types.from_string(vql.condition_to_vql(check)))}'
+			}
 			out += '${cline}\n'
 		}
 		out += 'NEXTID ${table.next_row_id}\n'
@@ -300,6 +303,21 @@ fn parse_payload(payload string) !planner.Database {
 					col.nullable = true
 					seen_null = true
 					ti++
+				} else if tok == 'CHECK' {
+					if ti + 1 >= cparts.len {
+						return error('corrupt snapshot: malformed CHECK at line ${i + 1}')
+					}
+					decoded_check := types.decode(cparts[ti + 1]) or {
+						return error('corrupt snapshot: invalid CHECK value at line ${i + 1}')
+					}
+					if decoded_check.kind != types.Kind.string {
+						return error('corrupt snapshot: CHECK value must be a string at line ${i + 1}')
+					}
+					check_cond := vql.parse_condition_text(decoded_check.string_value) or {
+						return error('corrupt snapshot: invalid CHECK condition at line ${i + 1}')
+					}
+					col.checks << check_cond
+					ti += 2
 				} else if tok == 'DEFAULT' {
 					if seen_default || ti + 1 >= cparts.len {
 						return error('corrupt snapshot: malformed DEFAULT at line ${i + 1}')

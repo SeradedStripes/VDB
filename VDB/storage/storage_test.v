@@ -155,3 +155,35 @@ fn test_column_constraints_persist() {
 	assert out[0].rows[0][2].string_value == ''
 	assert out[0].rows[0][3].int_value == 18
 }
+
+fn test_check_constraints_persist() {
+	dir := fresh_dir('vdb_storage_checks')
+	mut db := planner.new_database()
+	p := vql.parse(prog([
+		'TABLE.CREATE users/',
+		'\tid /i64/ PRIMARY KEY NOT NULL/',
+		'\tage /i64/ NOT NULL DEFAULT 18 CHECK age /i64/ >= 0/',
+		'TABLE/',
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'DATA/',
+	])) or { panic(err.msg()) }
+	planner.execute(mut db, p) or { panic(err.msg()) }
+	save(db, dir, 0) or { panic(err.msg()) }
+	loaded := load(dir) or { panic(err.msg()) }
+	table := loaded.tables['users'] or { panic('users table missing') }
+	assert table.columns[1].checks.len == 1
+	mut loaded_mut := loaded
+	bad := vql.parse(prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 2/',
+		'\tage /i64/ = -1/',
+		'DATA/',
+	])) or { panic(err.msg()) }
+	mut msg := ''
+	_ = planner.execute(mut loaded_mut, bad) or {
+		msg = err.msg()
+		[]planner.QueryResult{}
+	}
+	assert msg.contains('check constraint')
+}

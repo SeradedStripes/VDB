@@ -279,3 +279,43 @@ fn test_unique_violation_is_not_logged() {
 	assert out[0].rows.len == 1
 	assert out[0].rows[0][0].string_value == 'Ada'
 }
+
+fn test_check_violation_is_not_logged() {
+	dir := fresh_dir('vdb_recovery_check_not_logged')
+	mut db := planner.new_database()
+	mut wal_records := 0
+	wal_records = exec_persistent(mut db, dir, prog([
+		'TABLE.CREATE users/',
+		'\tid /i64/ PRIMARY KEY NOT NULL/',
+		'\tage /i64/ NOT NULL CHECK age /i64/ >= 0/',
+		'TABLE/',
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'\tage /i64/ = 36/',
+		'DATA/',
+	]), wal_records).wal_records
+	before := wal.read_records(dir) or { panic(err.msg()) }
+	bad := vql.parse(prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 2/',
+		'\tage /i64/ = -1/',
+		'DATA/',
+	])) or { panic(err.msg()) }
+	mut msg := ''
+	_ = execute(mut db, dir, bad, wal_records) or {
+		msg = err.msg()
+		ExecResult{
+			outcomes:    []planner.QueryResult{}
+			wal_records: wal_records
+		}
+	}
+	assert msg.contains('check constraint')
+	after := wal.read_records(dir) or { panic(err.msg()) }
+	assert after.payloads.len == before.payloads.len
+	reopened := open(dir) or { panic(err.msg()) }
+	mut db2 := reopened.db
+	q := vql.parse('DATA.QUERY age FROM users/') or { panic(err.msg()) }
+	out := planner.execute(mut db2, q) or { panic(err.msg()) }
+	assert out[0].rows.len == 1
+	assert out[0].rows[0][0].int_value == 36
+}

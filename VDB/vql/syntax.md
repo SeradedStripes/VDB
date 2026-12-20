@@ -102,6 +102,12 @@ Each constraint may appear at most once on a column.
 `UNIQUE` rejects duplicate values in the column across rows.
 `PRIMARY KEY` rejects duplicate values in the column across rows.
 `DEFAULT literal` supplies the value used when an insert omits the column.
+`CHECK condition` adds a row-level check constraint for the column.
+A check condition uses the same comparison grammar as a `WHERE` clause.
+Check comparisons compare a typed column operand against a literal.
+Multiple `CHECK` clauses may appear on one column.
+Every check condition must hold for an inserted or updated row.
+A violated check is an execution error and is checked before a WAL record is written during durable execution.
 The default literal kind must match the column type.
 A nullable column without a default fills with the typed zero value when an insert omits it.
 A NOT NULL column without a default must be assigned by every insert.
@@ -112,7 +118,7 @@ TABLE.CREATE users/
 	id /i64/ PRIMARY KEY NOT NULL/
 	name /str/ UNIQUE NOT NULL/
 	nick /str/ NULL DEFAULT "n/a"/
-	age /i64/ NOT NULL DEFAULT 18/
+	age /i64/ NOT NULL DEFAULT 18 CHECK age /i64/ >= 0/
 TABLE/
 ```
 
@@ -290,6 +296,8 @@ An insert that omits a schema column is a validation error.
 Duplicate assignments and duplicate columns remain parse errors from the parser stage.
 Multiple primary key markers in one table are a parse error.
 A default literal whose kind differs from its column type is a validation error.
+A check condition referencing an unknown column is a validation error.
+A check comparison whose typed operand differs from the referenced column type is a validation error.
 Unique and primary key violations are execution errors and are checked before a WAL record is written during durable execution.
 Trailing tokens after an instruction terminator remain parse errors from the parser stage.
 `TABLE.CREATE` adds its table to the working catalog for the rest of the program.
@@ -306,7 +314,7 @@ instruction    := table_create | table_describe | table_drop
                   | index_create | index_drop | tx_block
 table_create   := 'TABLE.CREATE' ident '/' column_def+ 'TABLE' '/'
 column_def     := ident '/' type '/' constraint* '/'
-constraint     := 'PRIMARY' 'KEY' | 'UNIQUE' | 'NOT' 'NULL' | 'NULL' | 'DEFAULT' literal
+constraint     := 'PRIMARY' 'KEY' | 'UNIQUE' | 'NOT' 'NULL' | 'NULL' | 'DEFAULT' literal | 'CHECK' condition
 table_describe := 'TABLE.DESCRIBE' ident '/'
 table_drop     := 'TABLE.DROP' ident 'CONFIRM' '/'
 data_insert    := 'DATA.INSERT' 'INTO' ident '/' typed_assign_line+ 'DATA' '/'

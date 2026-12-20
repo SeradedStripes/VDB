@@ -381,3 +381,41 @@ fn test_constraints_end_to_end() {
 	assert out[0].rows[1][3].int_value == 30
 	lifecycle.close(mut reopened) or { panic(err.msg()) }
 }
+
+fn test_check_constraints_end_to_end() {
+	dir := fresh_dir('vdb_integration_checks')
+	mut s := lifecycle.open(dir) or { panic(err.msg()) }
+	_ = lifecycle.execute_text(mut s, prog([
+		'TABLE.CREATE users/',
+		'\tid /i64/ PRIMARY KEY NOT NULL/',
+		'\tage /i64/ NOT NULL CHECK age /i64/ >= 0/',
+		'TABLE/',
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'\tage /i64/ = 36/',
+		'DATA/',
+	])) or { panic(err.msg()) }
+	mut msg := ''
+	_ = lifecycle.execute_text(mut s, prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 2/',
+		'\tage /i64/ = -1/',
+		'DATA/',
+	])) or {
+		msg = err.msg()
+		[]planner.QueryResult{}
+	}
+	assert msg.contains('check constraint')
+	_ = lifecycle.execute_text(mut s, prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 2/',
+		'\tage /i64/ = 20/',
+		'DATA/',
+	])) or { panic(err.msg()) }
+	lifecycle.close(mut s) or { panic(err.msg()) }
+	mut reopened := lifecycle.open(dir) or { panic(err.msg()) }
+	out := lifecycle.execute_text(mut reopened, 'DATA.QUERY age FROM users/') or { panic(err.msg()) }
+	assert out[0].rows.len == 2
+	assert out[0].rows[1][0].int_value == 20
+	lifecycle.close(mut reopened) or { panic(err.msg()) }
+}

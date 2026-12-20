@@ -501,3 +501,35 @@ fn test_required_column_missing_rejected() {
 		'DATA/',
 	])).contains('missing assignment')
 }
+
+fn test_check_constraint_enforced_on_insert_and_update() {
+	mut db := new_database()
+	_ = exec(mut db, prog([
+		'TABLE.CREATE users/',
+		'\tid /i64/ PRIMARY KEY NOT NULL/',
+		'\tage /i64/ NOT NULL CHECK age /i64/ >= 0 AND age /i64/ < 150/',
+		'TABLE/',
+	]))
+	_ = exec(mut db, prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'\tage /i64/ = 40/',
+		'DATA/',
+	]))
+	assert exec_err(mut db, prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 2/',
+		'\tage /i64/ = -1/',
+		'DATA/',
+	])).contains('check constraint')
+	assert exec_err(mut db, prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 3/',
+		'\tage /i64/ = 200/',
+		'DATA/',
+	])).contains('check constraint')
+	assert exec_err(mut db, 'DATA.UPDATE users SET age /i64/ = -5 WHERE id /i64/ == 1/').contains('check constraint')
+	out := exec(mut db, 'DATA.QUERY age FROM users/')
+	assert out[0].rows.len == 1
+	assert out[0].rows[0][0].int_value == 40
+}

@@ -272,3 +272,21 @@ fn test_validate_default_type_mismatch() {
 	}
 	assert false
 }
+
+fn test_validate_check_unknown_column() {
+	input := prog([
+		'TABLE.CREATE things/',
+		'\tage /i64/ NOT NULL CHECK nope /i64/ >= 0/',
+		'TABLE/',
+	])
+	assert validate_err(input, users_catalog()).contains('unknown column')
+}
+
+fn test_validate_check_type_mismatch() {
+	input := prog([
+		'TABLE.CREATE things/',
+		'\tage /i64/ NOT NULL CHECK age /str/ == "old"/',
+		'TABLE/',
+	])
+	assert validate_err(input, users_catalog()).contains('type mismatch')
+}
