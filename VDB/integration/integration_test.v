@@ -1,0 +1,175 @@
+module integration
+
+import lifecycle
+import os
+import planner
+
+fn fresh_dir(name string) string {
+	dir := os.join_path(os.temp_dir(), name)
+	os.rmdir_all(dir) or {}
+	return dir
+}
+
+fn prog(lines []string) string {
+	return lines.join('\n')
+}
+
+struct ModelRow {
+mut:
+	id     i64
+	name   string
+	age    i64
+	active bool
+	score  f64
+}
+
+struct Lcg {
+mut:
+	state u64
+}
+
+fn (mut l Lcg) next(n int) int {
+	l.state = l.state * u64(6364136223846793005) + u64(1442695040888963407)
+	return int((l.state >> 33) % u64(n))
+}
+
+fn assert_rows_match(out planner.QueryResult, expected []ModelRow) {
+	assert out.rows.len == expected.len
+	for idx, row in expected {
+		assert out.rows[idx][0].int_value == row.id
+		assert out.rows[idx][1].string_value == row.name
+		assert out.rows[idx][2].int_value == row.age
+		assert out.rows[idx][3].bool_value == row.active
+		assert out.rows[idx][4].float_value == row.score
+	}
+}
+
+fn assert_model(mut s lifecycle.Session, model []ModelRow) {
+	out := lifecycle.execute_text(mut s, 'DATA.QUERY ALL FROM users/') or { panic(err.msg()) }
+	assert out.len == 1
+	assert_rows_match(out[0], model)
+}
+
+fn find_model(model []ModelRow, id i64) int {
+	for idx, row in model {
+		if row.id == id {
+			return idx
+		}
+	}
+	return -1
+}
+
+fn test_model_based_operations_survive_reopen() {
+	dir := fresh_dir('vdb_integration_model')
+	mut s := lifecycle.open(dir) or { panic(err.msg()) }
+	_ = lifecycle.execute_text(mut s, prog([
+		'TABLE.CREATE users/',
+		'\tid /i64//',
+		'\tname /str//',
+		'\tage /i64//',
+		'\tactive /bool//',
+		'\tscore /f64//',
+		'TABLE/',
+	])) or { panic(err.msg()) }
+	mut model := []ModelRow{}
+	mut rng := Lcg{
+		state: u64(88172645463325252)
+	}
+	names := ['Ada', 'Bo', 'Cy', 'héllo 🌍', '', 'Dee']
+	score_texts := ['0.0', '1.5', '3.5', '99.25']
+	score_values := [0.0, 1.5, 3.5, 99.25]
+	mut next_id := i64(1)
+	for step := 0; step < 300; step++ {
+		op := rng.next(8)
+		if op == 0 {
+			name_idx := rng.next(names.len)
+			score_idx := rng.next(4)
+			age := rng.next(91)
+			active := rng.next(2) == 0
+			active_text := if active { 'true' } else { 'false' }
+			_ = lifecycle.execute_text(mut s, prog([
+				'DATA.INSERT INTO users/',
+				'\tid /i64/ = ${next_id}/',
+				'\tname /str/ = "${names[name_idx]}"/',
+				'\tage /i64/ = ${age}/',
+				'\tactive /bool/ = ${active_text}/',
+				'\tscore /f64/ = ${score_texts[score_idx]}/',
+				'DATA/',
+			])) or { panic(err.msg()) }
+			model << ModelRow{
+				id:     next_id
+				name:   names[name_idx]
+				age:    i64(age)
+				active: active
+				score:  score_values[score_idx]
+			}
+			next_id++
+		} else if op == 1 {
+			assert_model(mut s, model)
+		} else if op == 2 {
+			target := i64(1 + rng.next(int(next_id)))
+			out := lifecycle.execute_text(mut s, 'DATA.QUERY ALL FROM users WHERE id /i64/ == ${target}/') or { panic(err.msg()) }
+			found := find_model(model, target)
+			if found < 0 {
+				assert out[0].rows.len == 0
+			} else {
+				assert_rows_match(out[0], [model[found]])
+			}
+		} else if op == 3 {
+			threshold := rng.next(100)
+			out := lifecycle.execute_text(mut s, 'DATA.QUERY ALL FROM users WHERE age /i64/ >= ${threshold}/') or { panic(err.msg()) }
+			mut expected := []ModelRow{}
+			for row in model {
+				if row.age >= i64(threshold) {
+					expected << row
+				}
+			}
+			assert_rows_match(out[0], expected)
+		} else if op == 4 {
+			target := i64(1 + rng.next(int(next_id)))
+			new_age := rng.next(91)
+			_ = lifecycle.execute_text(mut s, 'DATA.UPDATE users SET age /i64/ = ${new_age} WHERE id /i64/ == ${target}/') or { panic(err.msg()) }
+			for idx := 0; idx < model.len; idx++ {
+				if model[idx].id == target {
+					model[idx].age = i64(new_age)
+				}
+			}
+		} else if op == 5 {
+			target := i64(1 + rng.next(int(next_id)))
+			_ = lifecycle.execute_text(mut s, 'DATA.DELETE FROM users WHERE id /i64/ == ${target}/') or { panic(err.msg()) }
+			mut kept := []ModelRow{}
+			for row in model {
+				if row.id != target {
+					kept << row
+				}
+			}
+			model = kept.clone()
+		} else if op == 6 {
+			threshold := rng.next(91)
+			target := i64(1 + rng.next(int(next_id)))
+			query := 'DATA.QUERY ALL FROM users WHERE (age /i64/ >= ${threshold} AND active /bool/ == true) OR id /i64/ == ${target}/'
+			out := lifecycle.execute_text(mut s, query) or { panic(err.msg()) }
+			mut expected := []ModelRow{}
+			for row in model {
+				if (row.age >= i64(threshold) && row.active) || row.id == target {
+					expected << row
+				}
+			}
+			assert_rows_match(out[0], expected)
+		} else {
+			lifecycle.close(mut s) or { panic(err.msg()) }
+			s = lifecycle.open(dir) or { panic(err.msg()) }
+			assert_model(mut s, model)
+		}
+		if step % 50 == 49 {
+			lifecycle.close(mut s) or { panic(err.msg()) }
+			s = lifecycle.open(dir) or { panic(err.msg()) }
+			assert_model(mut s, model)
+		}
+	}
+	assert_model(mut s, model)
+	lifecycle.close(mut s) or { panic(err.msg()) }
+	mut reopened := lifecycle.open(dir) or { panic(err.msg()) }
+	assert_model(mut reopened, model)
+	lifecycle.close(mut reopened) or { panic(err.msg()) }
+}

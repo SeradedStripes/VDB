@@ -198,6 +198,7 @@ fn test_socket_rejects_wrong_password() {
 	resp := protocol.decode_response(read_one_frame(mut client)) or { panic(err.msg()) }
 	assert resp.ok == false
 	assert resp.error_message.contains('authentication failed')
+	assert server.metrics.counter('auth_failures_total') == 1
 	client.close() or { panic(err.msg()) }
 	got := <-done
 	assert got == true
@@ -290,8 +291,30 @@ fn test_socket_ping_requires_auth() {
 	ping_resp := protocol.decode_response(read_one_frame(mut client)) or { panic(err.msg()) }
 	assert ping_resp.ok
 	assert ping_resp.queries.len == 0
+	assert server.metrics.counter('auth_required_total') == 1
+	assert server.metrics.counter('auth_success_total') == 1
+	assert server.metrics.counter('requests_total') == 1
 	client.close() or { panic(err.msg()) }
 	got := <-done
 	assert got == true
 	close(mut server) or { panic(err.msg()) }
+}
+
+fn test_metrics_recorded_for_requests() {
+	dir := fresh_dir('vdb_networking_metrics')
+	mut s := new_server('127.0.0.1:0', dir, 'test-password-16') or { panic(err.msg()) }
+	_ = s.handle_request(create_and_insert())
+	_ = s.handle_request('DATA.QUERY name FROM users/')
+	_ = s.handle_request('DATA.FROB users/')
+	assert s.metrics.counter('requests_total') == 3
+	assert s.metrics.counter('request_errors_total') == 1
+	snap := s.metrics_snapshot()
+	assert snap.histograms.len == 1
+	assert snap.histograms[0].name == 'request_duration_us'
+	assert snap.histograms[0].count == 3
+	assert snap.heatmaps.len == 1
+	assert snap.heatmaps[0].name == 'ops_by_latency'
+	assert snap.heatmaps[0].total == 3
+	assert s.diagnostics_text().contains('requests_total=3')
+	close(mut s) or { panic(err.msg()) }
 }

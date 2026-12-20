@@ -1,13 +1,16 @@
 module networking
 
+import diagnostics
 import lifecycle
 import logging
 import maintenance
+import metrics
 import net
 import os
 import planner
 import protocol
 import sync.stdatomic
+import time
 
 // A TCP server driving one owned lifecycle session.
 // Connections are handled in parallel goroutines.
@@ -17,6 +20,7 @@ pub:
 	addr      string
 	password  string
 	policy    maintenance.CheckpointPolicy
+	metrics   &metrics.Registry
 	stop_flag &stdatomic.AtomicVal[int] = unsafe { nil }
 	listen_fd &stdatomic.AtomicVal[int] = unsafe { nil }
 pub mut:
@@ -48,6 +52,7 @@ pub fn new_server_full(addr string, dir string, password string, policy maintena
 		policy:    policy
 		session:   session
 		port:      0
+		metrics:   metrics.new_registry()
 		stop_flag: stdatomic.new_atomic(0)
 		listen_fd: stdatomic.new_atomic(-1)
 		logger:    logger
@@ -83,16 +88,69 @@ pub fn close(mut s Server) ! {
 	lifecycle.close(mut s.session)!
 }
 
+fn latency_boundaries() []f64 {
+	return [50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0]
+}
+
+fn operation_labels() []string {
+	return ['TABLE', 'DATA', 'TX', 'AUTH', 'PING', 'OTHER']
+}
+
+fn operation_kind(text string) int {
+	t := text.trim_space()
+	if t.starts_with('TABLE.') {
+		return 0
+	}
+	if t.starts_with('DATA.') {
+		return 1
+	}
+	if t.starts_with('TX.') {
+		return 2
+	}
+	if t.starts_with('AUTH ') || t == 'AUTH' {
+		return 3
+	}
+	if t == 'PING' {
+		return 4
+	}
+	return 5
+}
+
+fn elapsed_us(start time.Time) f64 {
+	return f64(time.now().unix_micro() - start.unix_micro())
+}
+
+fn (mut s Server) record_request(text string, failed bool, duration_us f64) {
+	s.metrics.inc_counter('requests_total', 1)
+	if failed {
+		s.metrics.inc_counter('request_errors_total', 1)
+	}
+	s.metrics.observe_histogram('request_duration_us', latency_boundaries(), duration_us)
+	s.metrics.record_heatmap('ops_by_latency', operation_labels(), operation_kind(text), latency_boundaries(), duration_us) or {}
+}
+
+pub fn (s &Server) metrics_snapshot() metrics.RegistrySnapshot {
+	return s.metrics.snapshot()
+}
+
+pub fn (s &Server) diagnostics_text() string {
+	return diagnostics.report_text(s.metrics)
+}
+
 fn (mut s Server) handle_request(text string) string {
+	start := time.now()
 	outcomes := lifecycle.execute_text(mut s.session, text) or {
+		s.record_request(text, true, elapsed_us(start))
 		s.logger.warn('request failed', logging.str_field('error', err.msg()))
 		return protocol.encode_error(err.msg())
 	}
+	s.record_request(text, false, elapsed_us(start))
 	compacted := lifecycle.compact_if_needed(mut s.session, s.policy) or {
 		s.logger.warn('compaction failed', logging.str_field('error', err.msg()))
 		false
 	}
 	if compacted {
+		s.metrics.inc_counter('compactions_total', 1)
 		s.logger.info('wal compacted', logging.str_field('dir', s.session.dir))
 	}
 	return protocol.encode_success(outcomes)
@@ -128,19 +186,23 @@ fn (mut s Server) handle_connection(conn &net.TcpConn) ! {
 					provided := payload[5..]
 					if password_matches(s.password, provided) {
 						authed = true
+						s.metrics.inc_counter('auth_success_total', 1)
 						s.logger.info('client authenticated')
 						response = protocol.encode_success([]planner.QueryResult{})
 					} else {
+						s.metrics.inc_counter('auth_failures_total', 1)
 						s.logger.warn('authentication failed')
 						response = protocol.encode_error('authentication failed')
 					}
 				} else {
+					s.metrics.inc_counter('auth_required_total', 1)
 					s.logger.warn('request rejected before authentication')
 					response = protocol.encode_error('authentication required')
 				}
 			} else if s.password.len > 0 && payload.starts_with('AUTH ') {
 				response = protocol.encode_error('already authenticated')
 			} else if payload.trim_space() == 'PING' {
+				s.record_request('PING', false, 0)
 				s.logger.debug('health check')
 				response = protocol.encode_success([]planner.QueryResult{})
 			} else {

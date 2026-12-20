@@ -58,7 +58,7 @@ pub fn (f Field) value_string() string {
 	}
 }
 
-fn escape_json_string(s string) string {
+pub fn escape_json_string(s string) string {
 	mut out := []u8{cap: s.len + 8}
 	for c in s.bytes() {
 		match c {
