@@ -268,3 +268,30 @@ fn test_stop_unblocks_serve_forever() {
 	assert out[0].rows[0][0].string_value == 'Ada'
 	lifecycle.close(mut session) or { panic(err.msg()) }
 }
+
+fn test_socket_ping_requires_auth() {
+	dir := fresh_dir('vdb_networking_ping')
+	mut server := new_server('127.0.0.1:0', dir, 'test-password-16') or { panic(err.msg()) }
+	done := chan bool{}
+	go run_server(mut &server, done)
+	for server.port == 0 {
+		time.sleep(10 * time.millisecond)
+	}
+	mut client := net.dial_tcp('127.0.0.1:${server.port}') or { panic(err.msg()) }
+	client.set_read_timeout(5 * time.second)
+	client.write(protocol.encode_frame('PING')) or { panic(err.msg()) }
+	resp := protocol.decode_response(read_one_frame(mut client)) or { panic(err.msg()) }
+	assert resp.ok == false
+	assert resp.error_message.contains('authentication required')
+	client.write(auth_frame('test-password-16')) or { panic(err.msg()) }
+	auth_resp := protocol.decode_response(read_one_frame(mut client)) or { panic(err.msg()) }
+	assert auth_resp.ok
+	client.write(protocol.encode_frame('PING')) or { panic(err.msg()) }
+	ping_resp := protocol.decode_response(read_one_frame(mut client)) or { panic(err.msg()) }
+	assert ping_resp.ok
+	assert ping_resp.queries.len == 0
+	client.close() or { panic(err.msg()) }
+	got := <-done
+	assert got == true
+	close(mut server) or { panic(err.msg()) }
+}

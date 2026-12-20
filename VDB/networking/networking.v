@@ -57,13 +57,24 @@ pub fn new_server_full(addr string, dir string, password string, policy maintena
 // Stops accepting new connections and unblocks serve_forever.
 pub fn (s &Server) stop() {
 	s.stop_flag.store(1)
-	fd := s.listen_fd.swap(-1)
-	if fd != -1 {
-		os.fd_close(fd)
+	fd := s.listen_fd.load()
+	if fd == -1 {
+		return
 	}
 	if s.port > 0 {
-		mut c := net.dial_tcp('127.0.0.1:${s.port}') or { return }
+		mut c := net.dial_tcp('127.0.0.1:${s.port}') or {
+			old := s.listen_fd.swap(-1)
+			if old != -1 {
+				os.fd_close(old)
+			}
+			return
+		}
 		c.close() or {}
+		return
+	}
+	old := s.listen_fd.swap(-1)
+	if old != -1 {
+		os.fd_close(old)
 	}
 }
 
@@ -129,6 +140,9 @@ fn (mut s Server) handle_connection(conn &net.TcpConn) ! {
 				}
 			} else if s.password.len > 0 && payload.starts_with('AUTH ') {
 				response = protocol.encode_error('already authenticated')
+			} else if payload.trim_space() == 'PING' {
+				s.logger.debug('health check')
+				response = protocol.encode_success([]planner.QueryResult{})
 			} else {
 				response = s.handle_request(payload)
 			}

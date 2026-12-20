@@ -56,9 +56,9 @@ fn test_logger_filters_and_binds_fields() {
 	mut log := new_logger(LoggerConfig{
 		component: 'server'
 		min_level: .info
-		fmt: .json
-		sink: sink
-		fields: [str_field('service', 'vdb')]
+		fmt:       .json
+		sink:      sink
+		fields:    [str_field('service', 'vdb')]
 	})
 	log.debug('hidden')
 	log.info('visible', int_field('port', 7680))
