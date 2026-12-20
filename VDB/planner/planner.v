@@ -569,6 +569,151 @@ fn project_row(row []types.Value, resolved []string, schema []vql.ColumnDef) []t
 	return projected
 }
 
+fn agg_column_name(agg vql.Aggregate) string {
+	mut func_name := ''
+	match agg.func {
+		.count { func_name = 'count' }
+		.sum { func_name = 'sum' }
+		.min { func_name = 'min' }
+		.max { func_name = 'max' }
+		.avg { func_name = 'avg' }
+	}
+	if agg.all {
+		return func_name
+	}
+	return '${func_name}_${agg.column}'
+}
+
+struct AggState {
+mut:
+	count   u64
+	sum_i64 i64
+	sum_f64 f64
+	min     types.Value
+	max     types.Value
+	has     bool
+}
+
+struct GroupState {
+mut:
+	group_values []types.Value
+	states       []AggState
+}
+
+fn checked_add_i64(a i64, b i64) !i64 {
+	if b > 0 && a > 9223372036854775807 - b {
+		return error('integer overflow in SUM aggregate')
+	}
+	if b < 0 && a < -9223372036854775807 - 1 - b {
+		return error('integer overflow in SUM aggregate')
+	}
+	return a + b
+}
+
+fn zero_value(t vql.ValType) types.Value {
+	mut value := types.from_int(0)
+	match t {
+		.int { value = types.from_int(0) }
+		.string { value = types.from_string('') }
+		.bool { value = types.from_bool(false) }
+		.float { value = types.from_float(0.0) }
+	}
+	return value
+}
+
+fn update_agg(mut state AggState, agg vql.Aggregate, value types.Value) ! {
+	state.count++
+	if agg.func == vql.AggFunc.count {
+		return
+	}
+	if !state.has {
+		state.min = value
+		state.max = value
+		state.has = true
+	}
+	if agg.func == vql.AggFunc.sum {
+		if value.kind == types.Kind.int {
+			state.sum_i64 = checked_add_i64(state.sum_i64, value.int_value)!
+		} else if value.kind == types.Kind.float {
+			state.sum_f64 += value.float_value
+		}
+	} else if agg.func == vql.AggFunc.avg {
+		if value.kind == types.Kind.int {
+			state.sum_f64 += f64(value.int_value)
+		} else if value.kind == types.Kind.float {
+			state.sum_f64 += value.float_value
+		}
+	} else if agg.func == vql.AggFunc.min {
+		if cmp_typed_values(value, state.min) < 0 {
+			state.min = value
+		}
+	} else if agg.func == vql.AggFunc.max {
+		if cmp_typed_values(value, state.max) > 0 {
+			state.max = value
+		}
+	}
+}
+
+fn finalize_agg(state AggState, agg vql.Aggregate, col_typ vql.ValType) types.Value {
+	if agg.func == vql.AggFunc.count {
+		return types.from_int(i64(state.count))
+	}
+	if agg.func == vql.AggFunc.avg {
+		if state.count == 0 {
+			return types.from_float(0.0)
+		}
+		return types.from_float(state.sum_f64 / f64(state.count))
+	}
+	if agg.func == vql.AggFunc.sum {
+		if col_typ == vql.ValType.float {
+			return types.from_float(state.sum_f64)
+		}
+		return types.from_int(state.sum_i64)
+	}
+	if agg.func == vql.AggFunc.min {
+		if !state.has {
+			return zero_value(col_typ)
+		}
+		return state.min
+	}
+	if !state.has {
+		return zero_value(col_typ)
+	}
+	return state.max
+}
+
+struct SortableRow {
+	sort_value types.Value
+	desc       bool
+	values     []types.Value
+}
+
+fn compare_sortable(a &SortableRow, b &SortableRow) int {
+	c := cmp_typed_values(a.sort_value, b.sort_value)
+	if a.desc {
+		return -c
+	}
+	return c
+}
+
+struct SortableGroup {
+	group_values []types.Value
+	row          []types.Value
+}
+
+fn compare_sortable_group(a &SortableGroup, b &SortableGroup) int {
+	for idx, value in a.group_values {
+		if idx >= b.group_values.len {
+			return 1
+		}
+		c := cmp_typed_values(value, b.group_values[idx])
+		if c != 0 {
+			return c
+		}
+	}
+	return 0
+}
+
 fn execute_query(stmt vql.Query, db Database, mut outcomes []QueryResult) ! {
 	table := get_table(db, stmt.table)!
 	mut resolved := []string{}
@@ -609,19 +754,21 @@ fn execute_query(stmt vql.Query, db Database, mut outcomes []QueryResult) ! {
 			}
 		}
 	}
-	mut out_rows := [][]types.Value{}
+	if stmt.aggregates.len > 0 {
+		execute_aggregate(stmt, table, mut outcomes)!
+		return
+	}
+	mut matched := [][]types.Value{}
 	if used_index {
 		located := table.row_store.scan_ids(candidate_ids)!
 		for located_row in located {
-			row := located_row.values
 			mut include := true
 			if cond := stmt.cond {
-				include = eval_condition(cond, table.columns, row, stmt.table)!
+				include = eval_condition(cond, table.columns, located_row.values, stmt.table)!
 			}
-			if !include {
-				continue
+			if include {
+				matched << located_row.values
 			}
-			out_rows << project_row(row, resolved, table.columns)
 		}
 	} else {
 		mut cursor := table.row_store.cursor()
@@ -630,21 +777,149 @@ fn execute_query(stmt vql.Query, db Database, mut outcomes []QueryResult) ! {
 			if !has_more {
 				break
 			}
-			row := located_row.values
 			mut include := true
 			if cond := stmt.cond {
-				include = eval_condition(cond, table.columns, row, stmt.table)!
+				include = eval_condition(cond, table.columns, located_row.values, stmt.table)!
 			}
-			if !include {
-				continue
+			if include {
+				matched << located_row.values
 			}
-			out_rows << project_row(row, resolved, table.columns)
 		}
+	}
+	if order := stmt.order_by {
+		order_idx := column_index(table.columns, order.column)
+		desc := order.order == vql.SortOrder.desc
+		mut sortable := []SortableRow{}
+		for row in matched {
+			sortable << SortableRow{
+				sort_value: row[order_idx]
+				desc:       desc
+				values:     row
+			}
+		}
+		sortable.sort_with_compare(compare_sortable)
+		mut ordered := [][]types.Value{}
+		for item in sortable {
+			ordered << item.values
+		}
+		matched = ordered.clone()
+	}
+	if limit := stmt.limit {
+		if matched.len > limit {
+			matched = matched[..limit].clone()
+		}
+	}
+	mut out_rows := [][]types.Value{}
+	for row in matched {
+		out_rows << project_row(row, resolved, table.columns)
 	}
 	outcomes << QueryResult{
 		columns:    resolved
 		rows:       out_rows
 		used_index: used_index
+	}
+}
+
+fn execute_aggregate(stmt vql.Query, table Table, mut outcomes []QueryResult) ! {
+	mut columns := []string{}
+	for group_col in stmt.group_by {
+		columns << group_col
+	}
+	mut agg_col_typs := []vql.ValType{}
+	for agg in stmt.aggregates {
+		columns << agg_column_name(agg)
+		if agg.all {
+			agg_col_typs << vql.ValType.int
+			continue
+		}
+		col_idx := column_index(table.columns, agg.column)
+		if col_idx < 0 {
+			return error('unknown column ${agg.column} in table ${stmt.table}')
+		}
+		agg_col_typs << table.columns[col_idx].typ
+	}
+	mut groups := map[string]GroupState{}
+	mut group_order := []string{}
+	mut cursor := table.row_store.cursor()
+	for {
+		has_more, located_row := cursor.next()!
+		if !has_more {
+			break
+		}
+		if cond := stmt.cond {
+			if !eval_condition(cond, table.columns, located_row.values, stmt.table)! {
+				continue
+			}
+		}
+		mut group_values := []types.Value{}
+		mut key := ''
+		for group_col in stmt.group_by {
+			group_idx := column_index(table.columns, group_col)
+			group_values << located_row.values[group_idx]
+			key += types.encode(located_row.values[group_idx]) + ' '
+		}
+		if key !in groups {
+			mut states := []AggState{}
+			for ai in stmt.aggregates {
+				_ = ai
+				states << AggState{}
+			}
+			groups[key] = GroupState{
+				group_values: group_values
+				states:       states
+			}
+			group_order << key
+		}
+		mut group := groups[key] or { continue }
+		for ai, agg in stmt.aggregates {
+			mut state := group.states[ai]
+			if agg.all {
+				update_agg(mut state, agg, types.from_int(1))!
+			} else {
+				col_idx := column_index(table.columns, agg.column)
+				update_agg(mut state, agg, located_row.values[col_idx])!
+			}
+			group.states[ai] = state
+		}
+		groups[key] = group
+	}
+	mut result_rows := [][]types.Value{}
+	if stmt.group_by.len == 0 && groups.len == 0 {
+		mut row := []types.Value{}
+		for ai, agg in stmt.aggregates {
+			row << finalize_agg(AggState{}, agg, agg_col_typs[ai])
+		}
+		result_rows << row
+	} else {
+		mut ordered := []SortableGroup{}
+		for key in group_order {
+			group := groups[key] or { continue }
+			mut row := []types.Value{}
+			for value in group.group_values {
+				row << value
+			}
+			for ai, agg in stmt.aggregates {
+				row << finalize_agg(group.states[ai], agg, agg_col_typs[ai])
+			}
+			ordered << SortableGroup{
+				group_values: group.group_values
+				row:          row
+			}
+		}
+		ordered.sort_with_compare(compare_sortable_group)
+		for item in ordered {
+			result_rows << item.row
+		}
+	}
+	if limit := stmt.limit {
+		if result_rows.len > limit {
+			result_rows = result_rows[..limit].clone()
+		}
+	}
+	outcomes << QueryResult{
+		columns:    columns
+		rows:       result_rows
+		used_index: false
 	}
 }
 

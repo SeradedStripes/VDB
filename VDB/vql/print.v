@@ -26,6 +26,18 @@ fn op_symbol(op CmpOp) string {
 	return sym
 }
 
+fn agg_func_name(func AggFunc) string {
+	mut name := ''
+	match func {
+		.count { name = 'COUNT' }
+		.sum { name = 'SUM' }
+		.min { name = 'MIN' }
+		.max { name = 'MAX' }
+		.avg { name = 'AVG' }
+	}
+	return name
+}
+
 fn literal_text(lit Literal) string {
 	mut out := ''
 	match lit.typ {
@@ -125,13 +137,37 @@ fn statement_lines(stmt Statement, indent int) []string {
 		return lines
 	}
 	if stmt is Query {
-		mut cols := 'ALL'
-		if !stmt.all {
-			cols = stmt.columns.join(', ')
+		mut items := []string{}
+		if stmt.all {
+			items << 'ALL'
 		}
-		mut line := '${prefix}DATA.QUERY ${cols} FROM ${stmt.table}'
+		for col in stmt.columns {
+			items << col
+		}
+		for agg in stmt.aggregates {
+			mut name := agg_func_name(agg.func)
+			if agg.all {
+				name += ' ALL'
+			} else {
+				name += ' ${agg.column}'
+			}
+			items << name
+		}
+		mut line := '${prefix}DATA.QUERY ${items.join(', ')} FROM ${stmt.table}'
 		if cond := stmt.cond {
 			line += ' WHERE ${condition_text(cond)}'
+		}
+		if stmt.group_by.len > 0 {
+			line += ' GROUP BY ${stmt.group_by.join(', ')}'
+		}
+		if order := stmt.order_by {
+			line += ' ORDER BY ${order.column}'
+			if order.order == SortOrder.desc {
+				line += ' DESC'
+			}
+		}
+		if limit := stmt.limit {
+			line += ' LIMIT ${limit}'
 		}
 		line += '/'
 		return [line]

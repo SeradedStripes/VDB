@@ -26,6 +26,18 @@ fn op_symbol(op vql.CmpOp) string {
 	return sym
 }
 
+fn agg_func_name(func vql.AggFunc) string {
+	mut name := ''
+	match func {
+		.count { name = 'COUNT' }
+		.sum { name = 'SUM' }
+		.min { name = 'MIN' }
+		.max { name = 'MAX' }
+		.avg { name = 'AVG' }
+	}
+	return name
+}
+
 fn find_column(schema []vql.ColumnDef, name string) ?vql.ColumnDef {
 	for col in schema {
 		if col.name == name {
@@ -128,6 +140,34 @@ fn validate_statement(stmt vql.Statement, mut catalog map[string][]vql.ColumnDef
 				find_column(schema, col_name) or {
 					return error('unknown column ${col_name} in table ${stmt.table}')
 				}
+			}
+		}
+		for agg in stmt.aggregates {
+			if agg.all {
+				continue
+			}
+			col := find_column(schema, agg.column) or {
+				return error('unknown column ${agg.column} in table ${stmt.table}')
+			}
+			if agg.func == vql.AggFunc.sum || agg.func == vql.AggFunc.avg {
+				if col.typ != vql.ValType.int && col.typ != vql.ValType.float {
+					return error('aggregate ${agg_func_name(agg.func)} requires a numeric column, found ${type_name(col.typ)} column ${col.name}')
+				}
+			}
+			if agg.func == vql.AggFunc.min || agg.func == vql.AggFunc.max {
+				if col.typ == vql.ValType.bool {
+					return error('aggregate ${agg_func_name(agg.func)} requires an ordered column, found ${type_name(col.typ)} column ${col.name}')
+				}
+			}
+		}
+		for group_col in stmt.group_by {
+			find_column(schema, group_col) or {
+				return error('unknown column ${group_col} in table ${stmt.table}')
+			}
+		}
+		if order := stmt.order_by {
+			find_column(schema, order.column) or {
+				return error('unknown column ${order.column} in table ${stmt.table}')
 			}
 		}
 		cond := stmt.cond or { return }

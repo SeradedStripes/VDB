@@ -171,10 +171,30 @@ The column list is followed by `FROM table_name`.
 An optional `WHERE` clause filters the rows.
 Listing the same column twice is a parse error.
 `ALL` cannot be combined with a column list.
+The select list may contain aggregates: `COUNT`, `SUM`, `MIN`, `MAX`, and `AVG`.
+`COUNT ALL` counts rows and takes no column.
+`COUNT column` and the other aggregates take one column name.
+Listing the same aggregate twice is a parse error.
+Mixing plain columns and aggregates requires `GROUP BY`.
+`GROUP BY` takes a comma-separated column list and requires at least one aggregate.
+Every plain selected column must appear in `GROUP BY`.
+Every `GROUP BY` column must be selected.
+`ORDER BY column` sorts matching rows and accepts an optional `ASC` or `DESC`.
+`ORDER BY` is not allowed with aggregates.
+`LIMIT n` keeps at most `n` result rows and requires a non-negative integer literal.
+Clauses must appear in the order `WHERE`, `GROUP BY`, `ORDER BY`, `LIMIT`.
+Aggregate results without `GROUP BY` always return exactly one row.
+An empty input yields `COUNT` 0, `SUM` 0, `AVG` 0, and the typed zero for `MIN` and `MAX`.
+`SUM` on an `i64` column is checked for overflow.
+Grouped results are returned in group column order.
+`AVG` always returns `f64`.
 
 ```text
 DATA.QUERY ALL FROM users/
 DATA.QUERY name, age FROM users WHERE age /i64/ >= 18/
+DATA.QUERY COUNT ALL FROM users WHERE active /bool/ == true/
+DATA.QUERY active, COUNT ALL, SUM age FROM users GROUP BY active/
+DATA.QUERY name FROM users ORDER BY age DESC LIMIT 10/
 ```
 
 ## DATA.UPDATE
@@ -319,7 +339,13 @@ table_describe := 'TABLE.DESCRIBE' ident '/'
 table_drop     := 'TABLE.DROP' ident 'CONFIRM' '/'
 data_insert    := 'DATA.INSERT' 'INTO' ident '/' typed_assign_line+ 'DATA' '/'
 typed_assign_line := ident '/' type '/' '=' literal '/'
-data_query     := 'DATA.QUERY' ('ALL' | ident (',' ident)*) 'FROM' ident where_opt '/'
+data_query     := 'DATA.QUERY' select 'FROM' ident where_opt group_opt order_opt limit_opt '/'
+select         := 'ALL' | select_item (',' select_item)*
+select_item    := ident | agg
+agg            := ('COUNT' 'ALL' | ('COUNT' | 'SUM' | 'MIN' | 'MAX' | 'AVG') ident)
+group_opt      := 'GROUP' 'BY' ident (',' ident)* | empty
+order_opt      := 'ORDER' 'BY' ident ('ASC' | 'DESC')? | empty
+limit_opt      := 'LIMIT' int_literal | empty
 data_update    := 'DATA.UPDATE' ident 'SET' typed_assign (',' typed_assign)* where '/'
 typed_assign   := ident '/' type '/' '=' literal
 data_delete    := 'DATA.DELETE' 'FROM' ident where '/'

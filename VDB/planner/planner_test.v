@@ -599,3 +599,126 @@ fn test_update_conflict_with_untouched_row_is_atomic() {
 	out := exec(mut db, 'DATA.QUERY id, age FROM users/')
 	assert out[0].rows[0][1].int_value == 10
 }
+
+fn test_aggregate_count_sum_avg_min_max() {
+	mut db := new_database()
+	seed_three(mut db)
+	out := exec(mut db, 'DATA.QUERY COUNT ALL FROM users/')
+	assert out[0].columns == ['count']
+	assert out[0].rows.len == 1
+	assert out[0].rows[0][0].int_value == 3
+	out2 := exec(mut db, 'DATA.QUERY SUM age, AVG age, MIN age, MAX age FROM users/')
+	assert out2[0].columns == ['sum_age', 'avg_age', 'min_age', 'max_age']
+	assert out2[0].rows[0][0].int_value == 97
+	assert out2[0].rows[0][1].float_value == 97.0 / 3.0
+	assert out2[0].rows[0][2].int_value == 17
+	assert out2[0].rows[0][3].int_value == 44
+}
+
+fn test_aggregate_with_where() {
+	mut db := new_database()
+	seed_three(mut db)
+	out := exec(mut db, 'DATA.QUERY COUNT ALL FROM users WHERE age /i64/ >= 18/')
+	assert out[0].rows[0][0].int_value == 2
+}
+
+fn test_aggregate_empty_input() {
+	mut db := new_database()
+	seed_three(mut db)
+	out := exec(mut db, 'DATA.QUERY COUNT ALL, SUM age, AVG score FROM users WHERE id /i64/ > 100/')
+	assert out[0].rows.len == 1
+	assert out[0].rows[0][0].int_value == 0
+	assert out[0].rows[0][1].int_value == 0
+	assert out[0].rows[0][2].float_value == 0.0
+}
+
+fn test_group_by_aggregates() {
+	mut db := new_database()
+	seed_three(mut db)
+	out := exec(mut db, 'DATA.QUERY active, COUNT ALL, SUM age FROM users GROUP BY active/')
+	assert out[0].columns == ['active', 'count', 'sum_age']
+	assert out[0].rows.len == 2
+	assert out[0].rows[0][0].bool_value == false
+	assert out[0].rows[0][1].int_value == 1
+	assert out[0].rows[0][2].int_value == 17
+	assert out[0].rows[1][0].bool_value == true
+	assert out[0].rows[1][1].int_value == 2
+	assert out[0].rows[1][2].int_value == 80
+}
+
+fn test_group_by_limit() {
+	mut db := new_database()
+	seed_three(mut db)
+	out := exec(mut db, 'DATA.QUERY active, COUNT ALL FROM users GROUP BY active LIMIT 1/')
+	assert out[0].rows.len == 1
+}
+
+fn test_order_by_asc_desc() {
+	mut db := new_database()
+	seed_three(mut db)
+	asc := exec(mut db, 'DATA.QUERY name FROM users ORDER BY age/')
+	assert asc[0].rows[0][0].string_value == 'Bo'
+	assert asc[0].rows[1][0].string_value == 'Ada'
+	assert asc[0].rows[2][0].string_value == 'Cy'
+	desc := exec(mut db, 'DATA.QUERY name FROM users ORDER BY age DESC/')
+	assert desc[0].rows[0][0].string_value == 'Cy'
+	assert desc[0].rows[2][0].string_value == 'Bo'
+}
+
+fn test_order_by_string_column() {
+	mut db := new_database()
+	seed_three(mut db)
+	out := exec(mut db, 'DATA.QUERY name FROM users ORDER BY name/')
+	assert out[0].rows[0][0].string_value == 'Ada'
+	assert out[0].rows[1][0].string_value == 'Bo'
+	assert out[0].rows[2][0].string_value == 'Cy'
+}
+
+fn test_order_by_with_where_and_limit() {
+	mut db := new_database()
+	seed_three(mut db)
+	out := exec(mut db, 'DATA.QUERY name, age FROM users WHERE age /i64/ >= 18 ORDER BY age DESC LIMIT 1/')
+	assert out[0].rows.len == 1
+	assert out[0].rows[0][0].string_value == 'Cy'
+	assert out[0].rows[0][1].int_value == 44
+}
+
+fn test_limit_zero_returns_no_rows() {
+	mut db := new_database()
+	seed_three(mut db)
+	out := exec(mut db, 'DATA.QUERY ALL FROM users LIMIT 0/')
+	assert out[0].rows.len == 0
+}
+
+fn test_limit_larger_than_matches() {
+	mut db := new_database()
+	seed_three(mut db)
+	out := exec(mut db, 'DATA.QUERY ALL FROM users LIMIT 100/')
+	assert out[0].rows.len == 3
+}
+
+fn test_order_by_with_index_lookup() {
+	mut db := new_database()
+	seed_three(mut db)
+	_ = exec(mut db, 'INDEX.CREATE users_active ON users (active)/')
+	out := exec(mut db, 'DATA.QUERY name FROM users WHERE active /bool/ == true ORDER BY age DESC/')
+	assert out[0].used_index == true
+	assert out[0].rows[0][0].string_value == 'Cy'
+	assert out[0].rows[1][0].string_value == 'Ada'
+}
+
+fn test_sum_integer_overflow_rejected() {
+	mut db := new_database()
+	_ = exec(mut db, prog([
+		'TABLE.CREATE big/',
+		'\tn /i64//',
+		'TABLE/',
+		'DATA.INSERT INTO big/',
+		'\tn /i64/ = 9223372036854775807/',
+		'DATA/',
+		'DATA.INSERT INTO big/',
+		'\tn /i64/ = 1/',
+		'DATA/',
+	]))
+	assert exec_err(mut db, 'DATA.QUERY SUM n FROM big/').contains('overflow')
+}

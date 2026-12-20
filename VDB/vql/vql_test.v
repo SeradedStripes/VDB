@@ -628,3 +628,66 @@ fn test_empty_check_rejected() {
 	])
 	assert parse_err(input).contains('lowercase identifier')
 }
+
+fn test_aggregate_parses_and_prints() {
+	input := prog([
+		'DATA.QUERY COUNT ALL FROM users/',
+		'DATA.QUERY SUM age, AVG score FROM users/',
+		'DATA.QUERY age, COUNT ALL FROM users GROUP BY age/',
+		'DATA.QUERY active, MIN age, MAX age FROM users GROUP BY active/',
+	])
+	p := must_parse(input)
+	q0 := as_query(p.statements[0])
+	assert q0.aggregates.len == 1
+	assert q0.aggregates[0].func == AggFunc.count
+	assert q0.aggregates[0].all == true
+	q1 := as_query(p.statements[1])
+	assert q1.aggregates[0].column == 'age'
+	assert q1.aggregates[1].func == AggFunc.avg
+	q2 := as_query(p.statements[2])
+	assert q2.group_by[0] == 'age'
+	assert q2.columns[0] == 'age'
+	assert program_to_vql(p) == input
+}
+
+fn test_order_by_and_limit_parse_and_print() {
+	input := prog([
+		'DATA.QUERY ALL FROM users ORDER BY age DESC/',
+		'DATA.QUERY name FROM users ORDER BY name LIMIT 10/',
+		'DATA.QUERY ALL FROM users LIMIT 0/',
+	])
+	p := must_parse(input)
+	q0 := as_query(p.statements[0])
+	order := q0.order_by or { panic('missing order') }
+	assert order.column == 'age'
+	assert order.order == SortOrder.desc
+	q1 := as_query(p.statements[1])
+	assert q1.limit or { -1 } == 10
+	assert (q1.order_by or { panic('missing order') }).order == SortOrder.asc
+	assert program_to_vql(p) == input
+}
+
+fn test_query_clause_order_enforced() {
+	assert parse_err('DATA.QUERY ALL FROM users LIMIT 5 ORDER BY age/').contains('terminator')
+	assert parse_err('DATA.QUERY ALL FROM users ORDER BY age LIMIT -1/').contains('non-negative')
+}
+
+fn test_group_by_requires_aggregate() {
+	assert parse_err('DATA.QUERY age FROM users GROUP BY age/').contains('GROUP BY requires')
+}
+
+fn test_plain_and_aggregate_without_group_by_rejected() {
+	assert parse_err('DATA.QUERY age, COUNT ALL FROM users/').contains('require GROUP BY')
+}
+
+fn test_group_by_column_must_be_selected() {
+	assert parse_err('DATA.QUERY COUNT ALL FROM users GROUP BY age/').contains('must be selected')
+}
+
+fn test_order_by_with_aggregates_rejected() {
+	assert parse_err('DATA.QUERY COUNT ALL FROM users ORDER BY age/').contains('not allowed with aggregates')
+}
+
+fn test_duplicate_aggregate_rejected() {
+	assert parse_err('DATA.QUERY SUM age, SUM age FROM users/').contains('duplicate aggregate')
+}

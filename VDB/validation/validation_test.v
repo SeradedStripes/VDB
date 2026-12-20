@@ -290,3 +290,15 @@ fn test_validate_check_type_mismatch() {
 	])
 	assert validate_err(input, users_catalog()).contains('type mismatch')
 }
+
+fn test_aggregate_type_rules() {
+	must_validate('DATA.QUERY COUNT ALL, SUM age, AVG score, MIN name, MAX age FROM users/', users_catalog())
+	assert validate_err('DATA.QUERY SUM name FROM users/', users_catalog()).contains('numeric')
+	assert validate_err('DATA.QUERY AVG active FROM users/', users_catalog()).contains('numeric')
+	assert validate_err('DATA.QUERY MIN active FROM users/', users_catalog()).contains('ordered')
+	assert validate_err('DATA.QUERY nope, COUNT ALL FROM users GROUP BY nope/', users_catalog()).contains('unknown column')
+}
+
+fn test_order_by_unknown_column() {
+	assert validate_err('DATA.QUERY ALL FROM users ORDER BY nope/', users_catalog()).contains('unknown column')
+}

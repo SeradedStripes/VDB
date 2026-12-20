@@ -506,6 +506,17 @@ fn (mut p Parser) parse_insert_block(base int) !Statement {
 	})
 }
 
+fn agg_func_from_word(word string) ?AggFunc {
+	match word {
+		'COUNT' { return AggFunc.count }
+		'SUM' { return AggFunc.sum }
+		'MIN' { return AggFunc.min }
+		'MAX' { return AggFunc.max }
+		'AVG' { return AggFunc.avg }
+		else { return none }
+	}
+}
+
 fn (mut p Parser) parse_query_line(line SourceLine) !Statement {
 	mut c := p.make_cursor(line)
 	c.expect_word('DATA')!
@@ -513,16 +524,37 @@ fn (mut p Parser) parse_query_line(line SourceLine) !Statement {
 	c.expect_word('QUERY')!
 	mut all := false
 	mut columns := []string{}
+	mut aggregates := []Aggregate{}
 	if c.peek_text() == 'ALL' {
 		c.next_tok()!
 		all = true
 	} else {
 		for {
-			name := c.expect_ident()!
-			if name in columns {
-				return error('line ${line.num}: duplicate column ${name} in DATA.QUERY')
+			if func := agg_func_from_word(c.peek_text()) {
+				c.next_tok()!
+				mut agg := Aggregate{
+					func: func
+				}
+				if func == AggFunc.count && c.peek_text() == 'ALL' {
+					c.next_tok()!
+					agg.all = true
+				} else {
+					agg.column = c.expect_ident()!
+				}
+				for existing in aggregates {
+					if existing.func == agg.func && existing.column == agg.column
+						&& existing.all == agg.all {
+						return error('line ${line.num}: duplicate aggregate in DATA.QUERY')
+					}
+				}
+				aggregates << agg
+			} else {
+				name := c.expect_ident()!
+				if name in columns {
+					return error('line ${line.num}: duplicate column ${name} in DATA.QUERY')
+				}
+				columns << name
 			}
-			columns << name
 			if c.peek_kind() != .comma {
 				break
 			}
@@ -536,13 +568,84 @@ fn (mut p Parser) parse_query_line(line SourceLine) !Statement {
 		c.next_tok()!
 		cond = c.parse_condition()!
 	}
+	mut group_by := []string{}
+	if c.peek_text() == 'GROUP' {
+		c.next_tok()!
+		c.expect_word('BY')!
+		for {
+			name := c.expect_ident()!
+			if name in group_by {
+				return error('line ${line.num}: duplicate column ${name} in GROUP BY')
+			}
+			group_by << name
+			if c.peek_kind() != .comma {
+				break
+			}
+			c.next_tok()!
+		}
+		if aggregates.len == 0 {
+			return error('line ${line.num}: GROUP BY requires at least one aggregate in DATA.QUERY')
+		}
+		for name in columns {
+			if name !in group_by {
+				return error('line ${line.num}: column ${name} must appear in GROUP BY')
+			}
+		}
+		for name in group_by {
+			if name !in columns {
+				return error('line ${line.num}: column ${name} in GROUP BY must be selected')
+			}
+		}
+	} else if aggregates.len > 0 && columns.len > 0 {
+		return error('line ${line.num}: plain columns and aggregates require GROUP BY')
+	}
+	mut order_by := ?OrderBy(none)
+	if c.peek_text() == 'ORDER' {
+		c.next_tok()!
+		c.expect_word('BY')!
+		order_column := c.expect_ident()!
+		mut order := SortOrder.asc
+		if c.peek_text() == 'DESC' {
+			c.next_tok()!
+			order = .desc
+		} else if c.peek_text() == 'ASC' {
+			c.next_tok()!
+			order = .asc
+		}
+		if aggregates.len > 0 {
+			return error('line ${line.num}: ORDER BY is not allowed with aggregates')
+		}
+		order_by = OrderBy{
+			column: order_column
+			order:  order
+		}
+	}
+	mut limit := ?int(none)
+	if c.peek_text() == 'LIMIT' {
+		c.next_tok()!
+		limit_tok := c.next_tok()!
+		if limit_tok.kind != .int_lit || limit_tok.text.starts_with('-') {
+			return error('line ${line.num}: LIMIT requires a non-negative integer literal')
+		}
+		limit_value := parse_i64_checked(limit_tok.text) or {
+			return error('line ${line.num}: LIMIT is out of range')
+		}
+		if limit_value > i64(2147483647) {
+			return error('line ${line.num}: LIMIT is out of range')
+		}
+		limit = int(limit_value)
+	}
 	c.expect_kind(.slash, "'/' terminator")!
 	c.expect_end()!
 	return Statement(Query{
-		table:   table
-		columns: columns
-		all:     all
-		cond:    cond
+		table:      table
+		columns:    columns
+		all:        all
+		aggregates: aggregates
+		group_by:   group_by
+		order_by:   order_by
+		limit:      limit
+		cond:       cond
 	})
 }
 

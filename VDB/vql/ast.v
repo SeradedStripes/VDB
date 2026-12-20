@@ -100,14 +100,52 @@ pub:
 	assignments []TypedAssign
 }
 
+// An aggregate function in a DATA.QUERY.
+pub enum AggFunc {
+	count
+	sum
+	min
+	max
+	avg
+}
+
+// One aggregate select item such as SUM age or COUNT ALL.
+// `all` is valid only for COUNT and carries no column.
+pub struct Aggregate {
+pub:
+	func AggFunc
+pub mut:
+	column string
+	all    bool
+}
+
+// Sort direction for ORDER BY.
+pub enum SortOrder {
+	asc
+	desc
+}
+
+// One ORDER BY clause.
+pub struct OrderBy {
+pub:
+	column string
+	order  SortOrder
+}
+
 // A DATA.QUERY instruction.
 // `all` is true when the ALL keyword selected every column.
+// Plain columns and aggregates cannot mix without GROUP BY.
+// ORDER BY is rejected when aggregates are present.
 pub struct Query {
 pub:
-	table   string
-	columns []string
-	all     bool
-	cond    ?Condition
+	table      string
+	columns    []string
+	all        bool
+	aggregates []Aggregate
+	group_by   []string
+	order_by   ?OrderBy
+	limit      ?int
+	cond       ?Condition
 }
 
 // A DATA.UPDATE instruction.

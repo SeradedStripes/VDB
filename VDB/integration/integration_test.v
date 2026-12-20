@@ -419,3 +419,79 @@ fn test_check_constraints_end_to_end() {
 	assert out[0].rows[1][0].int_value == 20
 	lifecycle.close(mut reopened) or { panic(err.msg()) }
 }
+
+fn test_aggregate_order_limit_equivalence() {
+	dir := fresh_dir('vdb_integration_aggregate')
+	mut s := lifecycle.open(dir) or { panic(err.msg()) }
+	_ = lifecycle.execute_text(mut s, prog([
+		'TABLE.CREATE users/',
+		'\tid /i64//',
+		'\tage /i64//',
+		'\tactive /bool//',
+		'TABLE/',
+	])) or { panic(err.msg()) }
+	mut model := []ModelRow{}
+	for id := i64(1); id <= 20; id++ {
+		age := (id * 13) % 50
+		active := id % 3 == 0
+		active_text := if active { 'true' } else { 'false' }
+		_ = lifecycle.execute_text(mut s, prog([
+			'DATA.INSERT INTO users/',
+			'\tid /i64/ = ${id}/',
+			'\tage /i64/ = ${age}/',
+			'\tactive /bool/ = ${active_text}/',
+			'DATA/',
+		])) or { panic(err.msg()) }
+		model << ModelRow{
+			id:     id
+			age:    age
+			active: active
+		}
+	}
+	ordered := lifecycle.execute_text(mut s, 'DATA.QUERY id FROM users ORDER BY age DESC LIMIT 5/') or { panic(err.msg()) }
+	mut sorted := model.clone()
+	sorted.sort_with_compare(fn (a &ModelRow, b &ModelRow) int {
+		if a.age > b.age {
+			return -1
+		}
+		if a.age < b.age {
+			return 1
+		}
+		if a.id < b.id {
+			return -1
+		}
+		if a.id > b.id {
+			return 1
+		}
+		return 0
+	})
+	assert ordered[0].rows.len == 5
+	for idx := 0; idx < 5; idx++ {
+		assert ordered[0].rows[idx][0].int_value == sorted[idx].id
+	}
+	grouped := lifecycle.execute_text(mut s, 'DATA.QUERY active, COUNT ALL, SUM age FROM users GROUP BY active/') or { panic(err.msg()) }
+	assert grouped[0].rows.len == 2
+	for row in grouped[0].rows {
+		active_value := row[0].bool_value
+		mut expected_count := i64(0)
+		mut expected_sum := i64(0)
+		for entry in model {
+			if entry.active == active_value {
+				expected_count++
+				expected_sum += entry.age
+			}
+		}
+		assert row[1].int_value == expected_count
+		assert row[2].int_value == expected_sum
+	}
+	total := lifecycle.execute_text(mut s, 'DATA.QUERY COUNT ALL, MAX age FROM users/') or { panic(err.msg()) }
+	mut expected_max := i64(0)
+	for entry in model {
+		if entry.age > expected_max {
+			expected_max = entry.age
+		}
+	}
+	assert total[0].rows[0][0].int_value == 20
+	assert total[0].rows[0][1].int_value == expected_max
+	lifecycle.close(mut s) or { panic(err.msg()) }
+}
