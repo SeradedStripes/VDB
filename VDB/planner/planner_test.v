@@ -533,3 +533,69 @@ fn test_check_constraint_enforced_on_insert_and_update() {
 	assert out[0].rows.len == 1
 	assert out[0].rows[0][0].int_value == 40
 }
+
+fn test_update_is_atomic_on_constraint_failure() {
+	mut db := new_database()
+	_ = exec(mut db, prog([
+		'TABLE.CREATE users/',
+		'\tid /i64/ PRIMARY KEY NOT NULL/',
+		'\tage /i64/ UNIQUE NOT NULL/',
+		'TABLE/',
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'\tage /i64/ = 10/',
+		'DATA/',
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 2/',
+		'\tage /i64/ = 20/',
+		'DATA/',
+	]))
+	assert exec_err(mut db, 'DATA.UPDATE users SET age /i64/ = 30 WHERE id /i64/ >= 1/').contains('unique constraint')
+	out := exec(mut db, 'DATA.QUERY id, age FROM users/')
+	assert out[0].rows.len == 2
+	assert out[0].rows[0][1].int_value == 10
+	assert out[0].rows[1][1].int_value == 20
+}
+
+fn test_update_is_atomic_on_check_failure() {
+	mut db := new_database()
+	_ = exec(mut db, prog([
+		'TABLE.CREATE users/',
+		'\tid /i64/ PRIMARY KEY NOT NULL/',
+		'\tage /i64/ NOT NULL CHECK age /i64/ >= 0/',
+		'TABLE/',
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'\tage /i64/ = 10/',
+		'DATA/',
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 2/',
+		'\tage /i64/ = 20/',
+		'DATA/',
+	]))
+	assert exec_err(mut db, 'DATA.UPDATE users SET age /i64/ = -1 WHERE id /i64/ >= 1/').contains('check constraint')
+	out := exec(mut db, 'DATA.QUERY age FROM users/')
+	assert out[0].rows[0][0].int_value == 10
+	assert out[0].rows[1][0].int_value == 20
+}
+
+fn test_update_conflict_with_untouched_row_is_atomic() {
+	mut db := new_database()
+	_ = exec(mut db, prog([
+		'TABLE.CREATE users/',
+		'\tid /i64/ PRIMARY KEY NOT NULL/',
+		'\tage /i64/ UNIQUE NOT NULL/',
+		'TABLE/',
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'\tage /i64/ = 10/',
+		'DATA/',
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 2/',
+		'\tage /i64/ = 20/',
+		'DATA/',
+	]))
+	assert exec_err(mut db, 'DATA.UPDATE users SET age /i64/ = 20 WHERE id /i64/ == 1/').contains('unique constraint')
+	out := exec(mut db, 'DATA.QUERY id, age FROM users/')
+	assert out[0].rows[0][1].int_value == 10
+}

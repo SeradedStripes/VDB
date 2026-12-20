@@ -648,6 +648,12 @@ fn execute_query(stmt vql.Query, db Database, mut outcomes []QueryResult) ! {
 	}
 }
 
+struct RowUpdate {
+	row_id i64
+	old    []types.Value
+	new    []types.Value
+}
+
 fn execute_update(stmt vql.Update, mut db Database) ! {
 	mut table := get_table(db, stmt.table)!
 	mut target_idxs := []int{}
@@ -661,28 +667,48 @@ fn execute_update(stmt vql.Update, mut db Database) ! {
 		target_idxs << idx
 		target_values << value
 	}
-	mut matching := []i64{}
+	mut updates := []RowUpdate{}
 	mut cursor := table.row_store.cursor()
 	for {
 		has_more, located_row := cursor.next()!
 		if !has_more {
 			break
 		}
-		if eval_condition(stmt.cond, table.columns, located_row.values, stmt.table)! {
-			matching << located_row.row_id
+		if !eval_condition(stmt.cond, table.columns, located_row.values, stmt.table)! {
+			continue
 		}
-	}
-	for row_id in matching {
-		values := table.row_store.get(row_id)!
-		mut candidate := values.clone()
+		mut candidate := located_row.values.clone()
 		for ti, target_idx in target_idxs {
 			candidate[target_idx] = target_values[ti]
 		}
-		check_unique_scan_excluding(table, candidate, row_id)!
-		check_constraints(table, candidate)!
-		index_remove_all(mut table, row_id, values)
-		table.row_store.update(row_id, candidate)!
-		index_add_all(mut table, row_id, candidate)
+		updates << RowUpdate{
+			row_id: located_row.row_id
+			old:    located_row.values
+			new:    candidate
+		}
+	}
+	for upd in updates {
+		check_unique_scan_excluding(table, upd.new, upd.row_id)!
+		check_constraints(table, upd.new)!
+	}
+	for ci, col in table.columns {
+		if !col.unique && !col.primary_key {
+			continue
+		}
+		mut seen := map[string]i64{}
+		for upd in updates {
+			key := types.encode(upd.new[ci])
+			existing_id := seen[key] or { i64(0) }
+			if existing_id != 0 && existing_id != upd.row_id {
+				return error('unique constraint violated for column ${col.name} in table ${table.name}')
+			}
+			seen[key] = upd.row_id
+		}
+	}
+	for upd in updates {
+		index_remove_all(mut table, upd.row_id, upd.old)
+		table.row_store.update(upd.row_id, upd.new)!
+		index_add_all(mut table, upd.row_id, upd.new)
 	}
 	table.version++
 	db.tables[stmt.table] = table
