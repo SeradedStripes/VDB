@@ -571,12 +571,18 @@ fn (mut p Parser) parse_index_create_line(line SourceLine) !Statement {
 	c.expect_kind(.lparen, "'(' before column name")!
 	column := c.expect_ident()!
 	c.expect_kind(.rparen, "')' after column name")!
+	mut kind := IndexKind.hash
+	if c.peek_text() == 'BTREE' {
+		c.next_tok()!
+		kind = .btree
+	}
 	c.expect_kind(.slash, "'/' terminator")!
 	c.expect_end()!
 	return Statement(CreateIndex{
 		name:   name
 		table:  table
 		column: column
+		kind:   kind
 	})
 }
 

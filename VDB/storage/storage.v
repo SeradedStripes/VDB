@@ -94,7 +94,7 @@ fn kind_for(t vql.ValType) types.Kind {
 fn serialize(db planner.Database) string {
 	mut names := db.tables.keys()
 	names.sort()
-	mut out := 'VDB2\n'
+	mut out := 'VDB3\n'
 	for name in names {
 		table := db.tables[name] or { continue }
 		out += 'TABLE ${name} ${table.columns.len}\n'
@@ -113,7 +113,13 @@ fn serialize(db planner.Database) string {
 		idx_names.sort()
 		for idx_name in idx_names {
 			idx := table.indexes[idx_name] or { continue }
-			out += 'INDEX ${idx.name} ${idx.column}\n'
+			out += 'INDEX ${idx.name} ${idx.column} hash\n'
+		}
+		mut sorted_names := table.sorted_indexes.keys()
+		sorted_names.sort()
+		for idx_name in sorted_names {
+			idx := table.sorted_indexes[idx_name] or { continue }
+			out += 'INDEX ${idx.name} ${idx.column} btree\n'
 		}
 		out += 'ENDTABLE\n'
 	}
@@ -141,7 +147,7 @@ fn parse_count(text string) ?int {
 fn parse_payload(payload string) !planner.Database {
 	mut db := planner.new_database()
 	lines := payload.split('\n')
-	if lines.len == 0 || lines[0] != 'VDB2' {
+	if lines.len == 0 || lines[0] != 'VDB3' {
 		return error('corrupt snapshot: bad payload header')
 	}
 	mut seen_index_names := []string{}
@@ -221,8 +227,14 @@ fn parse_payload(payload string) !planner.Database {
 			}
 			if rline.starts_with('INDEX ') {
 				iparts := rline.split(' ')
-				if iparts.len != 3 {
+				if iparts.len != 4 {
 					return error('corrupt snapshot: malformed INDEX line ${i + 1}')
+				}
+				mut spec_kind := vql.IndexKind.hash
+				if iparts[3] == 'btree' {
+					spec_kind = .btree
+				} else if iparts[3] != 'hash' {
+					return error('corrupt snapshot: unknown index kind at line ${i + 1}')
 				}
 				if iparts[1] in seen_index_names {
 					return error('corrupt snapshot: duplicate index ${iparts[1]}')
@@ -241,6 +253,7 @@ fn parse_payload(payload string) !planner.Database {
 					name:   iparts[1]
 					table:  table_name
 					column: iparts[2]
+					kind:   spec_kind
 				}
 				i++
 				continue
@@ -293,6 +306,7 @@ fn parse_payload(payload string) !planner.Database {
 			return error('corrupt snapshot: NEXTID does not exceed row ids in table ${table_name}')
 		}
 		mut indexes := map[string]indexing.HashIndex{}
+		mut sorted_indexes := map[string]indexing.BTreeIndex{}
 		for spec in index_specs {
 			mut spec_col_idx := -1
 			for ci2, col in cols {
@@ -300,15 +314,20 @@ fn parse_payload(payload string) !planner.Database {
 					spec_col_idx = ci2
 				}
 			}
-			indexes[spec.name] = indexing.build(spec.name, table_name, spec.column, spec_col_idx, rows, row_ids)
+			if spec.kind == vql.IndexKind.btree {
+				sorted_indexes[spec.name] = indexing.build_btree(spec.name, table_name, spec.column, 16, spec_col_idx, rows, row_ids)
+			} else {
+				indexes[spec.name] = indexing.build(spec.name, table_name, spec.column, spec_col_idx, rows, row_ids)
+			}
 		}
 		db.tables[table_name] = planner.Table{
-			name:        table_name
-			columns:     cols
-			rows:        rows
-			row_ids:     row_ids
-			next_row_id: i64(next_id_count)
-			indexes:     indexes
+			name:           table_name
+			columns:        cols
+			rows:           rows
+			row_ids:        row_ids
+			next_row_id:    i64(next_id_count)
+			indexes:        indexes
+			sorted_indexes: sorted_indexes
 		}
 	}
 	return db

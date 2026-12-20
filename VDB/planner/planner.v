@@ -11,10 +11,11 @@ pub:
 	name    string
 	columns []vql.ColumnDef
 pub mut:
-	rows        [][]types.Value
-	row_ids     []i64
-	next_row_id i64
-	indexes     map[string]indexing.HashIndex
+	rows           [][]types.Value
+	row_ids        []i64
+	next_row_id    i64
+	indexes        map[string]indexing.HashIndex
+	sorted_indexes map[string]indexing.BTreeIndex
 }
 
 // An in-memory database holding named tables.
@@ -49,13 +50,18 @@ fn clone_database(db Database) Database {
 		for idx_name, idx in table.indexes {
 			indexes[idx_name] = idx.clone()
 		}
+		mut sorted_indexes := map[string]indexing.BTreeIndex{}
+		for idx_name, idx in table.sorted_indexes {
+			sorted_indexes[idx_name] = idx.clone_btree()
+		}
 		tables[name] = Table{
-			name:        table.name
-			columns:     table.columns
-			rows:        rows
-			row_ids:     table.row_ids.clone()
-			next_row_id: table.next_row_id
-			indexes:     indexes
+			name:           table.name
+			columns:        table.columns
+			rows:           rows
+			row_ids:        table.row_ids.clone()
+			next_row_id:    table.next_row_id
+			indexes:        indexes
+			sorted_indexes: sorted_indexes
 		}
 	}
 	return Database{
@@ -72,6 +78,15 @@ pub fn index_specs(db Database) []vql.CreateIndex {
 				name:   idx.name
 				table:  idx.table
 				column: idx.column
+				kind:   .hash
+			}
+		}
+		for idx in table.sorted_indexes.values() {
+			specs << vql.CreateIndex{
+				name:   idx.name
+				table:  idx.table
+				column: idx.column
+				kind:   .btree
 			}
 		}
 	}
@@ -84,12 +99,67 @@ fn find_index_name_for_column(table Table, column string) string {
 			return idx_name
 		}
 	}
+	for idx_name, idx in table.sorted_indexes {
+		if idx.column == column {
+			return idx_name
+		}
+	}
 	return ''
+}
+
+fn find_sorted_index_name_for_column(table Table, column string) string {
+	for idx_name, idx in table.sorted_indexes {
+		if idx.column == column {
+			return idx_name
+		}
+	}
+	return ''
+}
+
+fn index_add_all(mut table Table, row_id i64, row []types.Value) {
+	for idx_name in table.indexes.keys() {
+		mut idx := table.indexes[idx_name] or { continue }
+		col_idx := column_index(table.columns, idx.column)
+		if col_idx >= 0 && col_idx < row.len {
+			idx.add(row_id, row[col_idx])
+			table.indexes[idx_name] = idx
+		}
+	}
+	for idx_name in table.sorted_indexes.keys() {
+		mut idx := table.sorted_indexes[idx_name] or { continue }
+		col_idx := column_index(table.columns, idx.column)
+		if col_idx >= 0 && col_idx < row.len {
+			idx.add(row_id, row[col_idx])
+			table.sorted_indexes[idx_name] = idx
+		}
+	}
+}
+
+fn index_remove_all(mut table Table, row_id i64, row []types.Value) {
+	for idx_name in table.indexes.keys() {
+		mut idx := table.indexes[idx_name] or { continue }
+		col_idx := column_index(table.columns, idx.column)
+		if col_idx >= 0 && col_idx < row.len {
+			idx.remove(row_id, row[col_idx])
+			table.indexes[idx_name] = idx
+		}
+	}
+	for idx_name in table.sorted_indexes.keys() {
+		mut idx := table.sorted_indexes[idx_name] or { continue }
+		col_idx := column_index(table.columns, idx.column)
+		if col_idx >= 0 && col_idx < row.len {
+			idx.remove(row_id, row[col_idx])
+			table.sorted_indexes[idx_name] = idx
+		}
+	}
 }
 
 fn index_exists(db Database, name string) bool {
 	for table in db.tables.values() {
 		if name in table.indexes {
+			return true
+		}
+		if name in table.sorted_indexes {
 			return true
 		}
 	}
@@ -119,6 +189,95 @@ fn indexable_equality(table Table, cond vql.Condition) ?vql.Comparison {
 		}
 	}
 	return none
+}
+
+struct RangeLookup {
+pub mut:
+	index_name   string
+	has_lo       bool
+	lo           types.Value
+	lo_inclusive bool
+	has_hi       bool
+	hi           types.Value
+	hi_inclusive bool
+}
+
+fn cmp_typed_values(a types.Value, b types.Value) int {
+	if a.kind == types.Kind.int {
+		return cmp_i64(a.int_value, b.int_value)
+	}
+	if a.kind == types.Kind.float {
+		return cmp_f64(a.float_value, b.float_value)
+	}
+	if a.kind == types.Kind.string {
+		if a.string_value < b.string_value {
+			return -1
+		}
+		if a.string_value > b.string_value {
+			return 1
+		}
+		return 0
+	}
+	if a.bool_value == b.bool_value {
+		return 0
+	}
+	if !a.bool_value {
+		return -1
+	}
+	return 1
+}
+
+fn indexable_range(table Table, cond vql.Condition) ?RangeLookup {
+	for join in cond.joins {
+		if join != vql.LogicOp.and_op {
+			return none
+		}
+	}
+	mut plan := RangeLookup{
+		index_name: ''
+	}
+	mut found := false
+	for node in cond.nodes {
+		if node is vql.Comparison {
+			idx_name := find_sorted_index_name_for_column(table, node.column)
+			if idx_name.len == 0 {
+				continue
+			}
+			if !found {
+				plan.index_name = idx_name
+				found = true
+			} else if plan.index_name != idx_name {
+				continue
+			}
+			operand := literal_to_value(node.value)
+			if node.op == vql.CmpOp.eq {
+				plan.has_lo = true
+				plan.lo = operand
+				plan.lo_inclusive = true
+				plan.has_hi = true
+				plan.hi = operand
+				plan.hi_inclusive = true
+			} else if node.op == vql.CmpOp.gt || node.op == vql.CmpOp.ge {
+				inclusive := node.op == vql.CmpOp.ge
+				if !plan.has_lo || cmp_typed_values(operand, plan.lo) > 0 || (cmp_typed_values(operand, plan.lo) == 0 && !inclusive) {
+					plan.has_lo = true
+					plan.lo = operand
+					plan.lo_inclusive = inclusive
+				}
+			} else if node.op == vql.CmpOp.lt || node.op == vql.CmpOp.le {
+				inclusive := node.op == vql.CmpOp.le
+				if !plan.has_hi || cmp_typed_values(operand, plan.hi) < 0 || (cmp_typed_values(operand, plan.hi) == 0 && !inclusive) {
+					plan.has_hi = true
+					plan.hi = operand
+					plan.hi_inclusive = inclusive
+				}
+			}
+		}
+	}
+	if !found {
+		return none
+	}
+	return plan
 }
 
 fn catalog_of(db Database) map[string][]vql.ColumnDef {
@@ -298,12 +457,13 @@ fn execute_create(stmt vql.CreateTable, mut db Database) ! {
 		return error('table ${stmt.table} already exists')
 	}
 	db.tables[stmt.table] = Table{
-		name:        stmt.table
-		columns:     stmt.columns
-		rows:        [][]types.Value{}
-		row_ids:     []i64{}
-		next_row_id: i64(1)
-		indexes:     map[string]indexing.HashIndex{}
+		name:           stmt.table
+		columns:        stmt.columns
+		rows:           [][]types.Value{}
+		row_ids:        []i64{}
+		next_row_id:    i64(1)
+		indexes:        map[string]indexing.HashIndex{}
+		sorted_indexes: map[string]indexing.BTreeIndex{}
 	}
 }
 
@@ -323,14 +483,7 @@ fn execute_insert(stmt vql.Insert, mut db Database) ! {
 	row_id := table.next_row_id
 	table.next_row_id++
 	table.row_ids << row_id
-	for idx_name in table.indexes.keys() {
-		mut idx := table.indexes[idx_name] or { continue }
-		col_idx := column_index(table.columns, idx.column)
-		if col_idx >= 0 {
-			idx.add(row_id, row[col_idx])
-			table.indexes[idx_name] = idx
-		}
-	}
+	index_add_all(mut table, row_id, row)
 	table.rows << row
 	db.tables[stmt.table] = table
 }
@@ -353,16 +506,36 @@ fn execute_query(stmt vql.Query, db Database, mut outcomes []QueryResult) ! {
 	mut positions := []int{}
 	mut used_index := false
 	if cond := stmt.cond {
+		mut hash_done := false
 		if eq_cmp := indexable_equality(table, cond) {
-			idx_name := find_index_name_for_column(table, eq_cmp.column)
-			mut idx := table.indexes[idx_name] or { indexing.new_hash_index(idx_name, stmt.table, eq_cmp.column) }
-			mut candidate_ids := idx.lookup(literal_to_value(eq_cmp.value))
-			candidate_ids.sort()
-			used_index = true
-			for candidate_id in candidate_ids {
-				pos := row_position(table, candidate_id)
-				if pos >= 0 {
-					positions << pos
+			if find_sorted_index_name_for_column(table, eq_cmp.column).len == 0 {
+				idx_name := find_index_name_for_column(table, eq_cmp.column)
+				mut idx := table.indexes[idx_name] or { indexing.new_hash_index(idx_name, stmt.table, eq_cmp.column) }
+				mut candidate_ids := idx.lookup(literal_to_value(eq_cmp.value))
+				candidate_ids.sort()
+				used_index = true
+				hash_done = true
+				for candidate_id in candidate_ids {
+					pos := row_position(table, candidate_id)
+					if pos >= 0 {
+						positions << pos
+					}
+				}
+			}
+		}
+		if !hash_done {
+			if range_plan := indexable_range(table, cond) {
+				mut idx := table.sorted_indexes[range_plan.index_name] or {
+					indexing.new_btree_index(range_plan.index_name, stmt.table, '', 16)
+				}
+				mut candidate_ids := idx.lookup_range(range_plan.has_lo, range_plan.lo, range_plan.lo_inclusive, range_plan.has_hi, range_plan.hi, range_plan.hi_inclusive)
+				candidate_ids.sort()
+				used_index = true
+				for candidate_id in candidate_ids {
+					pos := row_position(table, candidate_id)
+					if pos >= 0 {
+						positions << pos
+					}
 				}
 			}
 		}
@@ -413,24 +586,14 @@ fn execute_update(stmt vql.Update, mut db Database) ! {
 		if !eval_condition(stmt.cond, table.columns, table.rows[ri], stmt.table)! {
 			continue
 		}
-		for idx_name in table.indexes.keys() {
-			mut idx := table.indexes[idx_name] or { continue }
-			col_idx := column_index(table.columns, idx.column)
-			if col_idx >= 0 && ri < table.row_ids.len {
-				idx.remove(table.row_ids[ri], table.rows[ri][col_idx])
-				table.indexes[idx_name] = idx
-			}
+		if ri < table.row_ids.len {
+			index_remove_all(mut table, table.row_ids[ri], table.rows[ri])
 		}
 		for ti, target_idx in target_idxs {
 			table.rows[ri][target_idx] = target_values[ti]
 		}
-		for idx_name in table.indexes.keys() {
-			mut idx := table.indexes[idx_name] or { continue }
-			col_idx := column_index(table.columns, idx.column)
-			if col_idx >= 0 && ri < table.row_ids.len {
-				idx.add(table.row_ids[ri], table.rows[ri][col_idx])
-				table.indexes[idx_name] = idx
-			}
+		if ri < table.row_ids.len {
+			index_add_all(mut table, table.row_ids[ri], table.rows[ri])
 		}
 	}
 	db.tables[stmt.table] = table
@@ -446,15 +609,8 @@ fn execute_delete(stmt vql.Delete, mut db Database) ! {
 			if ri < table.row_ids.len {
 				kept_ids << table.row_ids[ri]
 			}
-		} else {
-			for idx_name in table.indexes.keys() {
-				mut idx := table.indexes[idx_name] or { continue }
-				col_idx := column_index(table.columns, idx.column)
-				if col_idx >= 0 && ri < table.row_ids.len {
-					idx.remove(table.row_ids[ri], row[col_idx])
-					table.indexes[idx_name] = idx
-				}
-			}
+		} else if ri < table.row_ids.len {
+			index_remove_all(mut table, table.row_ids[ri], row)
 		}
 	}
 	table.rows = kept
@@ -474,7 +630,11 @@ fn execute_create_index(stmt vql.CreateIndex, mut db Database) ! {
 	if find_index_name_for_column(table, stmt.column).len > 0 {
 		return error('index already exists for table ${stmt.table} column ${stmt.column}')
 	}
-	table.indexes[stmt.name] = indexing.build(stmt.name, stmt.table, stmt.column, col_idx, table.rows, table.row_ids)
+	if stmt.kind == vql.IndexKind.btree {
+		table.sorted_indexes[stmt.name] = indexing.build_btree(stmt.name, stmt.table, stmt.column, 16, col_idx, table.rows, table.row_ids)
+	} else {
+		table.indexes[stmt.name] = indexing.build(stmt.name, stmt.table, stmt.column, col_idx, table.rows, table.row_ids)
+	}
 	db.tables[stmt.table] = table
 }
 
@@ -483,6 +643,11 @@ fn execute_drop_index(stmt vql.DropIndex, mut db Database) ! {
 		mut table := db.tables[table_name] or { continue }
 		if stmt.name in table.indexes {
 			table.indexes.delete(stmt.name)
+			db.tables[table_name] = table
+			return
+		}
+		if stmt.name in table.sorted_indexes {
+			table.sorted_indexes.delete(stmt.name)
 			db.tables[table_name] = table
 			return
 		}

@@ -200,7 +200,11 @@ At least one comparison is required after `WHERE`.
 ## INDEX.CREATE
 
 `INDEX.CREATE` is a single-line instruction.
-It has the form `INDEX.CREATE index_name ON table_name (column_name)/`.
+It has the form `INDEX.CREATE index_name ON table_name (column_name)/` by default.
+Appending `BTREE` before the terminator creates a sorted B-tree index instead of a hash index.
+```text
+INDEX.CREATE users_age_btree ON users (age) BTREE/
+```
 An index name is unique across the whole database.
 Only one index may exist for a given table and column.
 The parser accepts the syntax without knowing any table schema.
@@ -297,7 +301,7 @@ where          := 'WHERE' condition
 condition      := factor (('AND' | 'OR') factor)*
 factor         := comparison | '(' condition ')'
 comparison     := ident '/' type '/' ('==' | '!=' | '<' | '>' | '<=' | '>=') literal
-index_create   := 'INDEX.CREATE' ident 'ON' ident '(' ident ')' '/'
+index_create   := 'INDEX.CREATE' ident 'ON' ident '(' ident ')' 'BTREE'? '/'
 index_drop     := 'INDEX.DROP' ident '/'
 tx_block       := 'TX.BEGIN' '/' data_instruction+ tx_outcome 'TX' '/'
 tx_outcome     := 'TX.COMMIT' '/' | 'TX.ROLLBACK' '/'

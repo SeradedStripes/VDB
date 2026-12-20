@@ -215,3 +215,30 @@ fn test_index_replayed_from_wal() {
 	assert out[0].rows.len == 1
 	assert out[0].rows[0][0].string_value == 'Ada'
 }
+
+fn test_btree_replayed_from_wal() {
+	dir := fresh_dir('vdb_recovery_btree_replay')
+	mut db := planner.new_database()
+	mut wal_records := 0
+	input := prog([
+		'TABLE.CREATE users/',
+		'\tid /i64//',
+		'\tname /str//',
+		'\tage /i64//',
+		'TABLE/',
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'\tname /str/ = "Ada"/',
+		'\tage /i64/ = 36/',
+		'DATA/',
+		'INDEX.CREATE users_age_btree ON users (age) BTREE/',
+	])
+	wal_records = exec_persistent(mut db, dir, input, wal_records).wal_records
+	reopened := open(dir) or { panic(err.msg()) }
+	mut db2 := reopened.db
+	q := vql.parse('DATA.QUERY name FROM users WHERE age /i64/ >= 18/') or { panic(err.msg()) }
+	out := planner.execute(mut db2, q) or { panic(err.msg()) }
+	assert out[0].used_index == true
+	assert out[0].rows.len == 1
+	assert out[0].rows[0][0].string_value == 'Ada'
+}

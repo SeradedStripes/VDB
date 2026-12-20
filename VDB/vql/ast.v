@@ -131,6 +131,13 @@ pub:
 	table string
 }
 
+// The indexing structure requested by CREATE INDEX.
+// HASH is the default when no structure is named.
+pub enum IndexKind {
+	hash
+	btree
+}
+
 // An INDEX.CREATE instruction.
 // The index name is unique across the whole database.
 pub struct CreateIndex {
@@ -138,6 +145,7 @@ pub:
 	name   string
 	table  string
 	column string
+	kind   IndexKind = .hash
 }
 
 // An INDEX.DROP instruction.

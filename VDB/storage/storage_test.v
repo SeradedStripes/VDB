@@ -102,3 +102,18 @@ fn test_index_definitions_persist() {
 	assert out[0].rows.len == 1
 	assert out[0].rows[0][0].string_value == 'Ada Lovelace'
 }
+
+fn test_btree_definitions_persist() {
+	dir := fresh_dir('vdb_storage_btree')
+	mut db := seeded_db(dir)
+	p := vql.parse('INDEX.CREATE users_score_btree ON users (score) BTREE/') or { panic(err.msg()) }
+	planner.execute(mut db, p) or { panic(err.msg()) }
+	save(db, dir, 0) or { panic(err.msg()) }
+	loaded := load(dir) or { panic(err.msg()) }
+	mut loaded_mut := loaded
+	q := vql.parse('DATA.QUERY name FROM users WHERE score /f64/ >= 3.0/') or { panic(err.msg()) }
+	out := planner.execute(mut loaded_mut, q) or { panic(err.msg()) }
+	assert out[0].used_index == true
+	assert out[0].rows.len == 1
+	assert out[0].rows[0][0].string_value == 'Ada Lovelace'
+}

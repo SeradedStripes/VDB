@@ -358,3 +358,62 @@ fn test_index_tx_rollback() {
 	assert out[0].rows.len == 1
 	assert out[0].rows[0][0].string_value == 'Cy'
 }
+
+fn test_btree_range_lookup() {
+	mut db := new_database()
+	seed_three(mut db)
+	_ = exec(mut db, 'INDEX.CREATE users_age_btree ON users (age) BTREE/')
+	out := exec(mut db, 'DATA.QUERY name FROM users WHERE age /i64/ >= 18 AND age /i64/ < 44/')
+	assert out[0].used_index == true
+	assert out[0].rows.len == 1
+	assert out[0].rows[0][0].string_value == 'Ada'
+	out2 := exec(mut db, 'DATA.QUERY name FROM users WHERE age /i64/ > 36/')
+	assert out2[0].used_index == true
+	assert out2[0].rows.len == 1
+	assert out2[0].rows[0][0].string_value == 'Cy'
+	out3 := exec(mut db, 'DATA.QUERY name FROM users WHERE age /i64/ == 17/')
+	assert out3[0].used_index == true
+	assert out3[0].rows.len == 1
+	assert out3[0].rows[0][0].string_value == 'Bo'
+}
+
+fn test_btree_range_with_extra_filter() {
+	mut db := new_database()
+	seed_three(mut db)
+	_ = exec(mut db, 'INDEX.CREATE users_age_btree ON users (age) BTREE/')
+	out := exec(mut db, 'DATA.QUERY name FROM users WHERE age /i64/ >= 18 AND active /bool/ == false/')
+	assert out[0].used_index == true
+	assert out[0].rows.len == 0
+}
+
+fn test_btree_update_delete_maintenance() {
+	mut db := new_database()
+	seed_three(mut db)
+	_ = exec(mut db, 'INDEX.CREATE users_age_btree ON users (age) BTREE/')
+	_ = exec(mut db, 'DATA.UPDATE users SET age /i64/ = 45 WHERE id /i64/ == 3/')
+	out := exec(mut db, 'DATA.QUERY name FROM users WHERE age /i64/ >= 45/')
+	assert out[0].used_index == true
+	assert out[0].rows.len == 1
+	assert out[0].rows[0][0].string_value == 'Cy'
+	_ = exec(mut db, 'DATA.DELETE FROM users WHERE id /i64/ == 3/')
+	out2 := exec(mut db, 'DATA.QUERY name FROM users WHERE age /i64/ >= 45/')
+	assert out2[0].used_index == true
+	assert out2[0].rows.len == 0
+}
+
+fn test_btree_conflicts_with_hash_on_same_column() {
+	mut db := new_database()
+	seed_three(mut db)
+	_ = exec(mut db, 'INDEX.CREATE users_age ON users (age)/')
+	assert exec_err(mut db, 'INDEX.CREATE users_age_btree ON users (age) BTREE/').contains('already exists')
+}
+
+fn test_btree_drop_then_range_scans() {
+	mut db := new_database()
+	seed_three(mut db)
+	_ = exec(mut db, 'INDEX.CREATE users_age_btree ON users (age) BTREE/')
+	_ = exec(mut db, 'INDEX.DROP users_age_btree/')
+	out := exec(mut db, 'DATA.QUERY name FROM users WHERE age /i64/ >= 18/')
+	assert out[0].used_index == false
+	assert out[0].rows.len == 2
+}
