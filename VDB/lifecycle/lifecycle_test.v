@@ -6,6 +6,7 @@ import os
 import planner
 import recovery
 import storage
+import transactions
 import vql
 
 fn fresh_dir(name string) string {
@@ -342,4 +343,67 @@ fn test_transaction_state_errors() {
 	}
 	rollback_transaction(mut s) or { panic(err.msg()) }
 	close(mut s) or { panic(err.msg()) }
+}
+
+fn test_apply_external_transaction_persists() {
+	dir := fresh_dir('vdb_lifecycle_apply_tx')
+	mut s := open(dir) or { panic(err.msg()) }
+	_ = exec_text(mut s, prog([
+		'TABLE.CREATE users/',
+		'\tid /i64//',
+		'\tname /str//',
+		'TABLE/',
+	]))
+	snap := snapshot_database(mut s) or { panic(err.msg()) }
+	mut txn := transactions.begin_owned(snap)
+	p := vql.parse(prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'\tname /str/ = "Ada"/',
+		'DATA/',
+	])) or { panic(err.msg()) }
+	transactions.execute(mut txn, p) or { panic(err.msg()) }
+	before := exec_text(mut s, 'DATA.QUERY ALL FROM users/')
+	assert before[0].rows.len == 0
+	apply_transaction(mut s, mut txn) or { panic(err.msg()) }
+	after := exec_text(mut s, 'DATA.QUERY name FROM users/')
+	assert after[0].rows.len == 1
+	close(mut s) or { panic(err.msg()) }
+	mut s2 := open(dir) or { panic(err.msg()) }
+	out := exec_text(mut s2, 'DATA.QUERY name FROM users/')
+	assert out[0].rows.len == 1
+	assert out[0].rows[0][0].string_value == 'Ada'
+	close(mut s2) or { panic(err.msg()) }
+}
+
+fn test_apply_external_transaction_conflict() {
+	dir := fresh_dir('vdb_lifecycle_apply_conflict')
+	mut s := open(dir) or { panic(err.msg()) }
+	_ = exec_text(mut s, prog([
+		'TABLE.CREATE users/',
+		'\tid /i64//',
+		'TABLE/',
+	]))
+	snap := snapshot_database(mut s) or { panic(err.msg()) }
+	mut txn := transactions.begin_owned(snap)
+	p := vql.parse(prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'DATA/',
+	])) or { panic(err.msg()) }
+	transactions.execute(mut txn, p) or { panic(err.msg()) }
+	_ = exec_text(mut s, prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 2/',
+		'DATA/',
+	]))
+	apply_transaction(mut s, mut txn) or {
+		assert err.msg().contains('transaction conflict')
+		out := exec_text(mut s, 'DATA.QUERY ALL FROM users/')
+		assert out[0].rows.len == 1
+		assert out[0].rows[0][0].int_value == 2
+		close(mut s) or { panic(err.msg()) }
+		return
+	}
+	assert false
 }

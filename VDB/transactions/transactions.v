@@ -82,12 +82,18 @@ fn table_version(db planner.Database, table string) (bool, u64) {
 
 // Begins a transaction from a deep snapshot of the given database.
 pub fn begin(db planner.Database) &Transaction {
+	return begin_owned(planner.clone_database(db))
+}
+
+// Begins a transaction taking ownership of the given working database.
+// The database must not be mutated by the caller after this call.
+pub fn begin_owned(db planner.Database) &Transaction {
 	mut base_versions := map[string]u64{}
 	for name, table in db.tables {
 		base_versions[name] = table.version
 	}
 	return &Transaction{
-		working:       planner.clone_database(db)
+		working:       db
 		base_versions: base_versions
 		read_set:      []string{}
 		write_set:     []string{}

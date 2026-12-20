@@ -60,6 +60,38 @@ pub fn open_with_registry(dir string, mut registry &concurrency.DirRegistry) !Se
 	}
 }
 
+// Returns a deep snapshot clone of the committed session database.
+pub fn snapshot_database(mut s Session) !planner.Database {
+	require_open(s)!
+	s.exec_lock.lock()
+	defer {
+		s.exec_lock.unlock()
+	}
+	return planner.clone_database(s.db)
+}
+
+// Applies an external snapshot-isolated transaction to the session database.
+// Write-set conflicts abort the transaction without applying it.
+// On success the merged database is checkpointed before it becomes the session database.
+pub fn apply_transaction(mut s Session, mut txn &transactions.Transaction) ! {
+	require_open(s)!
+	s.exec_lock.lock()
+	defer {
+		s.exec_lock.unlock()
+	}
+	if s.has_transaction() {
+		return error('session transaction already active')
+	}
+	transactions.validate_commit(txn, s.db) or {
+		transactions.rollback(mut txn)
+		return error(err.msg())
+	}
+	mut candidate := planner.clone_database(s.db)
+	transactions.commit(mut txn, mut candidate)!
+	recovery.checkpoint(candidate, s.dir, s.wal_records)!
+	s.db = candidate
+}
+
 // Executes a parsed program against the session database.
 // Concurrent executions, checkpoints, and close are serialized by the session lock.
 pub fn execute(mut s Session, program vql.Program) ![]planner.QueryResult {

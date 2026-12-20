@@ -341,3 +341,159 @@ fn test_metrics_btree_range_counts_as_lookup() {
 	assert s.metrics.counter('scans_total') == 0
 	close(mut s) or { panic(err.msg()) }
 }
+
+fn test_socket_connection_transaction_isolation() {
+	dir := fresh_dir('vdb_networking_conn_tx')
+	mut server := new_server('127.0.0.1:0', dir, 'test-password-16') or { panic(err.msg()) }
+	done := chan bool{}
+	go run_server_n(mut &server, 2, done)
+	for server.port == 0 {
+		time.sleep(10 * time.millisecond)
+	}
+	mut client1 := net.dial_tcp('127.0.0.1:${server.port}') or { panic(err.msg()) }
+	mut client2 := net.dial_tcp('127.0.0.1:${server.port}') or { panic(err.msg()) }
+	client1.set_read_timeout(5 * time.second)
+	client2.set_read_timeout(5 * time.second)
+	client1.write(auth_frame('test-password-16')) or { panic(err.msg()) }
+	assert (protocol.decode_response(read_one_frame(mut client1)) or { panic(err.msg()) }).ok
+	client2.write(auth_frame('test-password-16')) or { panic(err.msg()) }
+	assert (protocol.decode_response(read_one_frame(mut client2)) or { panic(err.msg()) }).ok
+	client1.write(protocol.encode_frame(prog([
+		'TABLE.CREATE users/',
+		'\tid /i64//',
+		'\tname /str//',
+		'TABLE/',
+	]))) or { panic(err.msg()) }
+	assert (protocol.decode_response(read_one_frame(mut client1)) or { panic(err.msg()) }).ok
+	client1.write(protocol.encode_frame('TX.BEGIN')) or { panic(err.msg()) }
+	assert (protocol.decode_response(read_one_frame(mut client1)) or { panic(err.msg()) }).ok
+	client1.write(protocol.encode_frame(prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'\tname /str/ = "Ada"/',
+		'DATA/',
+	]))) or { panic(err.msg()) }
+	assert (protocol.decode_response(read_one_frame(mut client1)) or { panic(err.msg()) }).ok
+	client2.write(protocol.encode_frame('DATA.QUERY ALL FROM users/')) or { panic(err.msg()) }
+	before_commit := protocol.decode_response(read_one_frame(mut client2)) or { panic(err.msg()) }
+	assert before_commit.ok
+	assert before_commit.queries[0].rows.len == 0
+	client1.write(protocol.encode_frame('TX.COMMIT')) or { panic(err.msg()) }
+	commit_resp := protocol.decode_response(read_one_frame(mut client1)) or { panic(err.msg()) }
+	assert commit_resp.ok
+	client2.write(protocol.encode_frame('DATA.QUERY name FROM users/')) or { panic(err.msg()) }
+	after_commit := protocol.decode_response(read_one_frame(mut client2)) or { panic(err.msg()) }
+	assert after_commit.ok
+	assert after_commit.queries[0].rows.len == 1
+	assert after_commit.queries[0].rows[0][0].string_value == 'Ada'
+	client1.close() or { panic(err.msg()) }
+	client2.close() or { panic(err.msg()) }
+	got := <-done
+	assert got == true
+	assert server.metrics.counter('tx_begins_total') == 1
+	assert server.metrics.counter('tx_commits_total') == 1
+	close(mut server) or { panic(err.msg()) }
+}
+
+fn test_socket_connection_transaction_rollback_and_errors() {
+	dir := fresh_dir('vdb_networking_conn_tx_rollback')
+	mut server := new_server('127.0.0.1:0', dir, 'test-password-16') or { panic(err.msg()) }
+	done := chan bool{}
+	go run_server(mut &server, done)
+	for server.port == 0 {
+		time.sleep(10 * time.millisecond)
+	}
+	mut client := net.dial_tcp('127.0.0.1:${server.port}') or { panic(err.msg()) }
+	client.set_read_timeout(5 * time.second)
+	client.write(auth_frame('test-password-16')) or { panic(err.msg()) }
+	assert (protocol.decode_response(read_one_frame(mut client)) or { panic(err.msg()) }).ok
+	client.write(protocol.encode_frame('TX.COMMIT')) or { panic(err.msg()) }
+	no_txn := protocol.decode_response(read_one_frame(mut client)) or { panic(err.msg()) }
+	assert no_txn.ok == false
+	assert no_txn.error_message.contains('no active transaction')
+	client.write(protocol.encode_frame(prog([
+		'TABLE.CREATE users/',
+		'\tid /i64//',
+		'TABLE/',
+	]))) or { panic(err.msg()) }
+	assert (protocol.decode_response(read_one_frame(mut client)) or { panic(err.msg()) }).ok
+	client.write(protocol.encode_frame('TX.BEGIN')) or { panic(err.msg()) }
+	assert (protocol.decode_response(read_one_frame(mut client)) or { panic(err.msg()) }).ok
+	client.write(protocol.encode_frame('TX.BEGIN')) or { panic(err.msg()) }
+	double_begin := protocol.decode_response(read_one_frame(mut client)) or { panic(err.msg()) }
+	assert double_begin.ok == false
+	assert double_begin.error_message.contains('already active')
+	client.write(protocol.encode_frame(prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'DATA/',
+	]))) or { panic(err.msg()) }
+	assert (protocol.decode_response(read_one_frame(mut client)) or { panic(err.msg()) }).ok
+	client.write(protocol.encode_frame('TX.ROLLBACK')) or { panic(err.msg()) }
+	assert (protocol.decode_response(read_one_frame(mut client)) or { panic(err.msg()) }).ok
+	client.write(protocol.encode_frame('DATA.QUERY ALL FROM users/')) or { panic(err.msg()) }
+	after := protocol.decode_response(read_one_frame(mut client)) or { panic(err.msg()) }
+	assert after.ok
+	assert after.queries[0].rows.len == 0
+	client.close() or { panic(err.msg()) }
+	got := <-done
+	assert got == true
+	assert server.metrics.counter('tx_rollbacks_total') == 1
+	close(mut server) or { panic(err.msg()) }
+}
+
+fn test_socket_connection_transaction_conflict() {
+	dir := fresh_dir('vdb_networking_conn_tx_conflict')
+	mut server := new_server('127.0.0.1:0', dir, 'test-password-16') or { panic(err.msg()) }
+	done := chan bool{}
+	go run_server_n(mut &server, 2, done)
+	for server.port == 0 {
+		time.sleep(10 * time.millisecond)
+	}
+	mut client1 := net.dial_tcp('127.0.0.1:${server.port}') or { panic(err.msg()) }
+	mut client2 := net.dial_tcp('127.0.0.1:${server.port}') or { panic(err.msg()) }
+	client1.set_read_timeout(5 * time.second)
+	client2.set_read_timeout(5 * time.second)
+	client1.write(auth_frame('test-password-16')) or { panic(err.msg()) }
+	assert (protocol.decode_response(read_one_frame(mut client1)) or { panic(err.msg()) }).ok
+	client2.write(auth_frame('test-password-16')) or { panic(err.msg()) }
+	assert (protocol.decode_response(read_one_frame(mut client2)) or { panic(err.msg()) }).ok
+	client1.write(protocol.encode_frame(prog([
+		'TABLE.CREATE users/',
+		'\tid /i64//',
+		'\tname /str//',
+		'TABLE/',
+	]))) or { panic(err.msg()) }
+	assert (protocol.decode_response(read_one_frame(mut client1)) or { panic(err.msg()) }).ok
+	client1.write(protocol.encode_frame('TX.BEGIN')) or { panic(err.msg()) }
+	assert (protocol.decode_response(read_one_frame(mut client1)) or { panic(err.msg()) }).ok
+	client1.write(protocol.encode_frame(prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'\tname /str/ = "Ada"/',
+		'DATA/',
+	]))) or { panic(err.msg()) }
+	assert (protocol.decode_response(read_one_frame(mut client1)) or { panic(err.msg()) }).ok
+	client2.write(protocol.encode_frame(prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'\tname /str/ = "Bo"/',
+		'DATA/',
+	]))) or { panic(err.msg()) }
+	assert (protocol.decode_response(read_one_frame(mut client2)) or { panic(err.msg()) }).ok
+	client1.write(protocol.encode_frame('TX.COMMIT')) or { panic(err.msg()) }
+	commit_resp := protocol.decode_response(read_one_frame(mut client1)) or { panic(err.msg()) }
+	assert commit_resp.ok == false
+	assert commit_resp.error_message.contains('transaction conflict')
+	client1.write(protocol.encode_frame('DATA.QUERY name FROM users/')) or { panic(err.msg()) }
+	after := protocol.decode_response(read_one_frame(mut client1)) or { panic(err.msg()) }
+	assert after.ok
+	assert after.queries[0].rows.len == 1
+	assert after.queries[0].rows[0][0].string_value == 'Bo'
+	client1.close() or { panic(err.msg()) }
+	client2.close() or { panic(err.msg()) }
+	got := <-done
+	assert got == true
+	assert server.metrics.counter('tx_conflicts_total') == 1
+	close(mut server) or { panic(err.msg()) }
+}

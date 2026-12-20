@@ -11,6 +11,8 @@ import planner
 import protocol
 import sync.stdatomic
 import time
+import transactions
+import vql
 import vdb
 
 // A TCP server driving one owned lifecycle session.
@@ -138,6 +140,33 @@ pub fn (s &Server) diagnostics_text() string {
 	return diagnostics.report_text(s.metrics)
 }
 
+fn (mut s Server) record_outcomes(outcomes []planner.QueryResult) {
+	for outcome in outcomes {
+		if outcome.used_index {
+			s.metrics.inc_counter('index_lookups_total', 1)
+		} else {
+			s.metrics.inc_counter('scans_total', 1)
+		}
+	}
+}
+
+fn (mut s Server) handle_txn_request(text string, mut txn &transactions.Transaction) string {
+	start := time.now()
+	program := vql.parse(text) or {
+		s.record_request(text, true, elapsed_us(start))
+		s.logger.warn('transaction request failed', logging.str_field('error', err.msg()))
+		return protocol.encode_error(err.msg())
+	}
+	outcomes := transactions.execute(mut txn, program) or {
+		s.record_request(text, true, elapsed_us(start))
+		s.logger.warn('transaction request failed', logging.str_field('error', err.msg()))
+		return protocol.encode_error(err.msg())
+	}
+	s.record_request(text, false, elapsed_us(start))
+	s.record_outcomes(outcomes)
+	return protocol.encode_success(outcomes)
+}
+
 fn (mut s Server) handle_request(text string) string {
 	start := time.now()
 	outcomes := lifecycle.execute_text(mut s.session, text) or {
@@ -146,13 +175,7 @@ fn (mut s Server) handle_request(text string) string {
 		return protocol.encode_error(err.msg())
 	}
 	s.record_request(text, false, elapsed_us(start))
-	for outcome in outcomes {
-		if outcome.used_index {
-			s.metrics.inc_counter('index_lookups_total', 1)
-		} else {
-			s.metrics.inc_counter('scans_total', 1)
-		}
-	}
+	s.record_outcomes(outcomes)
 	compacted := lifecycle.compact_if_needed(mut s.session, s.policy) or {
 		s.logger.warn('compaction failed', logging.str_field('error', err.msg()))
 		false
@@ -180,6 +203,8 @@ fn (mut s Server) handle_connection(conn &net.TcpConn) ! {
 		buf: []u8{}
 	}
 	mut authed := s.password.len == 0
+	mut txn := transactions.begin(planner.new_database())
+	transactions.rollback(mut txn)
 	mut buf := []u8{len: 4096}
 	for {
 		n := conn.read(mut buf)!
@@ -213,6 +238,56 @@ fn (mut s Server) handle_connection(conn &net.TcpConn) ! {
 				s.record_request('PING', false, 0)
 				s.logger.debug('health check')
 				response = protocol.encode_success([]planner.QueryResult{})
+			} else if payload.trim_space() == 'TX.BEGIN' {
+				if txn.is_active() {
+					response = protocol.encode_error('transaction already active')
+				} else {
+					mut snap := planner.new_database()
+					mut snap_err := ''
+					snap = lifecycle.snapshot_database(mut s.session) or {
+						snap_err = err.msg()
+						planner.new_database()
+					}
+					if snap_err.len > 0 {
+						response = protocol.encode_error(snap_err)
+					} else {
+						txn = transactions.begin_owned(snap)
+						s.metrics.inc_counter('tx_begins_total', 1)
+						s.logger.info('transaction begun')
+						response = protocol.encode_success([]planner.QueryResult{})
+					}
+				}
+			} else if payload.trim_space() == 'TX.COMMIT' {
+				if !txn.is_active() {
+					response = protocol.encode_error('no active transaction')
+				} else {
+					mut apply_err := ''
+					lifecycle.apply_transaction(mut s.session, mut txn) or {
+						apply_err = err.msg()
+					}
+					if apply_err.len > 0 {
+						if apply_err.contains('transaction conflict') {
+							s.metrics.inc_counter('tx_conflicts_total', 1)
+						}
+						s.logger.warn('transaction commit failed', logging.str_field('error', apply_err))
+						response = protocol.encode_error(apply_err)
+					} else {
+						s.metrics.inc_counter('tx_commits_total', 1)
+						s.logger.info('transaction committed')
+						response = protocol.encode_success([]planner.QueryResult{})
+					}
+				}
+			} else if payload.trim_space() == 'TX.ROLLBACK' {
+				if !txn.is_active() {
+					response = protocol.encode_error('no active transaction')
+				} else {
+					transactions.rollback(mut txn)
+					s.metrics.inc_counter('tx_rollbacks_total', 1)
+					s.logger.info('transaction rolled back')
+					response = protocol.encode_success([]planner.QueryResult{})
+				}
+			} else if txn.is_active() {
+				response = s.handle_txn_request(payload, mut txn)
 			} else {
 				response = s.handle_request(payload)
 			}
