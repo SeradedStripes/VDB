@@ -488,3 +488,50 @@ pub fn (mut s Server) serve_forever() ! {
 	}
 	s.logger.info('server stopped', logging.bool_field('stopped', stopped))
 }
+
+fn read_response_frame(mut conn &net.TcpConn, mut decoder protocol.FrameDecoder, mut buf []u8) !protocol.DecodedResponse {
+	for {
+		n := conn.read(mut buf)!
+		if n == 0 {
+			return error('connection closed during healthcheck')
+		}
+		payloads := decoder.feed(buf[..n])!
+		if payloads.len > 0 {
+			return protocol.decode_response(payloads[0])!
+		}
+	}
+}
+
+// Probes a running VDB server for health.
+// Always performs a HELLO version handshake.
+// When a password is given, it also authenticates and sends PING.
+// Returns an error on connection failure, timeout, version mismatch, auth failure, or ping failure.
+pub fn healthcheck(addr string, password string) ! {
+	mut client := net.dial_tcp(addr)!
+	defer {
+		client.close() or {}
+	}
+	client.set_read_timeout(3 * time.second)
+	mut decoder := protocol.FrameDecoder{
+		buf: []u8{}
+	}
+	mut buf := []u8{len: 4096}
+	client.write(protocol.encode_frame('HELLO ${vdb.protocol_version}'))!
+	hello := read_response_frame(mut client, mut decoder, mut buf)!
+	if !hello.ok {
+		return error('healthcheck hello failed: ${hello.error_message}')
+	}
+	if password.len == 0 {
+		return
+	}
+	client.write(protocol.encode_frame('AUTH ${password}'))!
+	auth := read_response_frame(mut client, mut decoder, mut buf)!
+	if !auth.ok {
+		return error('healthcheck authentication failed: ${auth.error_message}')
+	}
+	client.write(protocol.encode_frame('PING'))!
+	ping := read_response_frame(mut client, mut decoder, mut buf)!
+	if !ping.ok {
+		return error('healthcheck ping failed: ${ping.error_message}')
+	}
+}

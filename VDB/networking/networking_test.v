@@ -655,3 +655,21 @@ fn test_drain_waits_for_active_connections() {
 	assert got == true
 	close(mut server) or { panic(err.msg()) }
 }
+
+fn test_healthcheck_against_server() {
+	dir := fresh_dir('vdb_networking_healthcheck')
+	mut server := new_server('127.0.0.1:0', dir, 'test-password-16') or { panic(err.msg()) }
+	done := chan bool{}
+	go run_server_n(mut &server, 3, done)
+	for server.port == 0 {
+		time.sleep(10 * time.millisecond)
+	}
+	healthcheck('127.0.0.1:${server.port}', 'test-password-16') or { panic(err.msg()) }
+	healthcheck('127.0.0.1:${server.port}', '') or { panic(err.msg()) }
+	healthcheck('127.0.0.1:${server.port}', 'wrong-password-16') or {
+		assert err.msg().contains('authentication failed')
+	}
+	got := <-done
+	assert got == true
+	close(mut server) or { panic(err.msg()) }
+}

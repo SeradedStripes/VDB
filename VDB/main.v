@@ -36,6 +36,31 @@ fn apply_reload(mut server networking.Server, mut cfg config.Config, mut logger 
 	cfg = reloaded
 }
 
+// The healthcheck flag runs one probe and exits instead of starting the server.
+pub const healthcheck_flag = '--healthcheck'
+
+fn health_addr(listen_addr string) string {
+	if listen_addr.starts_with('0.0.0.0:') {
+		return '127.0.0.1:' + listen_addr[8..]
+	}
+	if listen_addr.starts_with(':') {
+		return '127.0.0.1' + listen_addr
+	}
+	return listen_addr
+}
+
+fn run_healthcheck() int {
+	cfg := config.load() or {
+		eprintln('healthcheck config error: ${err.msg()}')
+		return 1
+	}
+	networking.healthcheck(health_addr(cfg.listen_addr), cfg.password) or {
+		eprintln('healthcheck failed: ${err.msg()}')
+		return 1
+	}
+	return 0
+}
+
 fn run_server(mut server networking.Server, done chan bool) {
 	server.serve_forever() or {
 		eprintln('server error: ${err.msg()}')
@@ -44,6 +69,9 @@ fn run_server(mut server networking.Server, done chan bool) {
 }
 
 fn main() {
+	if os.args.len > 1 && os.args[1] == healthcheck_flag {
+		exit(run_healthcheck())
+	}
 	mut boot_log := logging.new_logger(logging.LoggerConfig{
 		component: 'main'
 		min_level: .info
