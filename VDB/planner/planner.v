@@ -379,19 +379,28 @@ fn filler_value(col vql.ColumnDef) types.Value {
 	return value
 }
 
-fn check_unique(table Table, existing []LocatedRow, candidate []types.Value, exclude_row_id i64) ! {
-	for ci, col in table.columns {
-		if !col.unique && !col.primary_key {
+fn check_unique_scan(table Table, candidate []types.Value) ! {
+	return check_unique_scan_excluding(table, candidate, i64(0))
+}
+
+fn check_unique_scan_excluding(table Table, candidate []types.Value, exclude_row_id i64) ! {
+	mut cursor := table.row_store.cursor()
+	for {
+		has_more, existing_row := cursor.next()!
+		if !has_more {
+			return
+		}
+		if existing_row.row_id == exclude_row_id {
 			continue
 		}
-		if ci >= candidate.len {
-			continue
-		}
-		for existing_row in existing {
-			if existing_row.row_id == exclude_row_id {
+		for ci, col in table.columns {
+			if !col.unique && !col.primary_key {
 				continue
 			}
-			if ci < existing_row.values.len && cmp_typed_values(candidate[ci], existing_row.values[ci]) == 0 {
+			if ci >= candidate.len || ci >= existing_row.values.len {
+				continue
+			}
+			if cmp_typed_values(candidate[ci], existing_row.values[ci]) == 0 {
 				return error('unique constraint violated for column ${col.name} in table ${table.name}')
 			}
 		}
@@ -543,13 +552,21 @@ fn execute_insert(stmt vql.Insert, mut db Database) ! {
 			return error('missing assignment for column ${col.name} in table ${stmt.table}')
 		}
 	}
-	existing := table.row_store.scan_all()!
-	check_unique(table, existing, row, -1)!
+	check_unique_scan(table, row)!
 	check_constraints(table, row)!
 	row_id := table.row_store.append(row)!
 	index_add_all(mut table, row_id, row)
 	table.version++
 	db.tables[stmt.table] = table
+}
+
+fn project_row(row []types.Value, resolved []string, schema []vql.ColumnDef) []types.Value {
+	mut projected := []types.Value{}
+	for col_name in resolved {
+		idx := column_index(schema, col_name)
+		projected << row[idx]
+	}
+	return projected
 }
 
 fn execute_query(stmt vql.Query, db Database, mut outcomes []QueryResult) ! {
@@ -567,7 +584,6 @@ fn execute_query(stmt vql.Query, db Database, mut outcomes []QueryResult) ! {
 			resolved << col_name
 		}
 	}
-	located := table.row_store.scan_all()!
 	mut candidate_ids := []i64{}
 	mut used_index := false
 	if cond := stmt.cond {
@@ -593,28 +609,37 @@ fn execute_query(stmt vql.Query, db Database, mut outcomes []QueryResult) ! {
 			}
 		}
 	}
-	mut visible := []LocatedRow{}
-	for row in located {
-		if !used_index || row.row_id in candidate_ids {
-			visible << row
-		}
-	}
 	mut out_rows := [][]types.Value{}
-	for located_row in visible {
-		row := located_row.values
-		mut include := true
-		if cond := stmt.cond {
-			include = eval_condition(cond, table.columns, row, stmt.table)!
+	if used_index {
+		located := table.row_store.scan_ids(candidate_ids)!
+		for located_row in located {
+			row := located_row.values
+			mut include := true
+			if cond := stmt.cond {
+				include = eval_condition(cond, table.columns, row, stmt.table)!
+			}
+			if !include {
+				continue
+			}
+			out_rows << project_row(row, resolved, table.columns)
 		}
-		if !include {
-			continue
+	} else {
+		mut cursor := table.row_store.cursor()
+		for {
+			has_more, located_row := cursor.next()!
+			if !has_more {
+				break
+			}
+			row := located_row.values
+			mut include := true
+			if cond := stmt.cond {
+				include = eval_condition(cond, table.columns, row, stmt.table)!
+			}
+			if !include {
+				continue
+			}
+			out_rows << project_row(row, resolved, table.columns)
 		}
-		mut projected := []types.Value{}
-		for col_name in resolved {
-			idx := column_index(table.columns, col_name)
-			projected << row[idx]
-		}
-		out_rows << projected
 	}
 	outcomes << QueryResult{
 		columns:    resolved
@@ -636,20 +661,28 @@ fn execute_update(stmt vql.Update, mut db Database) ! {
 		target_idxs << idx
 		target_values << value
 	}
-	existing := table.row_store.scan_all()!
-	for located_row in existing {
-		if !eval_condition(stmt.cond, table.columns, located_row.values, stmt.table)! {
-			continue
+	mut matching := []i64{}
+	mut cursor := table.row_store.cursor()
+	for {
+		has_more, located_row := cursor.next()!
+		if !has_more {
+			break
 		}
-		mut candidate := located_row.values.clone()
+		if eval_condition(stmt.cond, table.columns, located_row.values, stmt.table)! {
+			matching << located_row.row_id
+		}
+	}
+	for row_id in matching {
+		values := table.row_store.get(row_id)!
+		mut candidate := values.clone()
 		for ti, target_idx in target_idxs {
 			candidate[target_idx] = target_values[ti]
 		}
-		check_unique(table, existing, candidate, located_row.row_id)!
+		check_unique_scan_excluding(table, candidate, row_id)!
 		check_constraints(table, candidate)!
-		index_remove_all(mut table, located_row.row_id, located_row.values)
-		table.row_store.update(located_row.row_id, candidate)!
-		index_add_all(mut table, located_row.row_id, candidate)
+		index_remove_all(mut table, row_id, values)
+		table.row_store.update(row_id, candidate)!
+		index_add_all(mut table, row_id, candidate)
 	}
 	table.version++
 	db.tables[stmt.table] = table
@@ -657,12 +690,21 @@ fn execute_update(stmt vql.Update, mut db Database) ! {
 
 fn execute_delete(stmt vql.Delete, mut db Database) ! {
 	mut table := get_table(db, stmt.table)!
-	existing := table.row_store.scan_all()!
-	for located_row in existing {
-		if eval_condition(stmt.cond, table.columns, located_row.values, stmt.table)! {
-			index_remove_all(mut table, located_row.row_id, located_row.values)
-			table.row_store.delete(located_row.row_id)!
+	mut matching := []i64{}
+	mut cursor := table.row_store.cursor()
+	for {
+		has_more, located_row := cursor.next()!
+		if !has_more {
+			break
 		}
+		if eval_condition(stmt.cond, table.columns, located_row.values, stmt.table)! {
+			matching << located_row.row_id
+		}
+	}
+	for row_id in matching {
+		values := table.row_store.get(row_id)!
+		index_remove_all(mut table, row_id, values)
+		table.row_store.delete(row_id)!
 	}
 	table.version++
 	db.tables[stmt.table] = table

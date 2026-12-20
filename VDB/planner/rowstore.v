@@ -392,3 +392,77 @@ pub fn (s RowStore) clone_store() !&RowStore {
 	cloned.pool.flush()!
 	return cloned
 }
+
+// A forward cursor over the live rows of a row store.
+// Only the current page chunk is held, so scans stream page by page.
+pub struct RowCursor {
+mut:
+	store         &RowStore
+	pos           int
+	last_page_idx int = -1
+	last_chunk    []u8
+}
+
+// Creates a cursor positioned at the first live row.
+pub fn (mut s RowStore) cursor() &RowCursor {
+	return &RowCursor{
+		store:         s
+		pos:           0
+		last_page_idx: -1
+	}
+}
+
+// Advances the cursor.
+// Returns false once every live row has been yielded.
+pub fn (mut c RowCursor) next() !(bool, LocatedRow) {
+	if c.pos >= c.store.locations.len {
+		return false, LocatedRow{
+			row_id: i64(0)
+			values: []types.Value{}
+		}
+	}
+	loc := c.store.locations[c.pos]
+	c.pos++
+	if loc.page_idx != c.last_page_idx {
+		c.last_chunk = c.store.pool.get(loc.page_idx)!
+		c.last_page_idx = loc.page_idx
+	}
+	payload := c.last_chunk[loc.offset + 5..loc.offset + loc.len].bytestr()
+	decoded := decode_row(payload)!
+	return true, decoded
+}
+
+// Returns only the rows whose ids appear in the given list.
+// The id list is sorted and matched in one pass over the location index.
+pub fn (mut s RowStore) scan_ids(ids []i64) ![]LocatedRow {
+	mut wanted := ids.clone()
+	wanted.sort()
+	mut found := []LocatedRow{}
+	mut wi := 0
+	mut last_page_idx := -1
+	mut last_chunk := []u8{}
+	for loc in s.locations {
+		for wi < wanted.len && wanted[wi] < loc.row_id {
+			wi++
+		}
+		if wi >= wanted.len {
+			break
+		}
+		if wanted[wi] != loc.row_id {
+			continue
+		}
+		if loc.page_idx != last_page_idx {
+			last_chunk = s.pool.get(loc.page_idx)!
+			last_page_idx = loc.page_idx
+		}
+		payload := last_chunk[loc.offset + 5..loc.offset + loc.len].bytestr()
+		found << decode_row(payload)!
+		wi++
+	}
+	return found
+}
+
+// Returns the number of live rows without loading row data.
+pub fn (s RowStore) row_count() int {
+	return s.locations.len
+}
