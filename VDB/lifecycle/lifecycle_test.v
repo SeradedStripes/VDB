@@ -407,3 +407,59 @@ fn test_apply_external_transaction_conflict() {
 	}
 	assert false
 }
+
+fn test_session_backup_and_restore() {
+	dir := fresh_dir('vdb_lifecycle_backup_restore')
+	backup_path := os.join_path(os.temp_dir(), 'vdb_lifecycle_backup.vdbbak')
+	os.rm(backup_path) or {}
+	mut s := open(dir) or { panic(err.msg()) }
+	_ = exec_text(mut s, prog([
+		'TABLE.CREATE users/',
+		'\tid /i64//',
+		'\tname /str//',
+		'TABLE/',
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'\tname /str/ = "Ada"/',
+		'DATA/',
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 2/',
+		'\tname /str/ = "Bo"/',
+		'DATA/',
+	]))
+	info := create_backup(mut s, backup_path) or { panic(err.msg()) }
+	assert info.wal_records_applied == 3
+	_ = exec_text(mut s, prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 3/',
+		'\tname /str/ = "Cy"/',
+		'DATA/',
+	]))
+	restored := restore(mut s, backup_path) or { panic(err.msg()) }
+	assert restored.wal_records_applied == 3
+	out := exec_text(mut s, 'DATA.QUERY name FROM users/')
+	assert out[0].rows.len == 2
+	close(mut s) or { panic(err.msg()) }
+	mut s2 := open(dir) or { panic(err.msg()) }
+	out2 := exec_text(mut s2, 'DATA.QUERY name FROM users/')
+	assert out2[0].rows.len == 2
+	close(mut s2) or { panic(err.msg()) }
+}
+
+fn test_restore_during_transaction_rejected() {
+	dir := fresh_dir('vdb_lifecycle_restore_tx')
+	mut s := open(dir) or { panic(err.msg()) }
+	_ = exec_text(mut s, prog([
+		'TABLE.CREATE users/',
+		'\tid /i64//',
+		'TABLE/',
+	]))
+	begin_transaction(mut s) or { panic(err.msg()) }
+	restore(mut s, '/tmp/does-not-matter.vdbbak') or {
+		assert err.msg().contains('active transaction')
+		rollback_transaction(mut s) or { panic(err.msg()) }
+		close(mut s) or { panic(err.msg()) }
+		return
+	}
+	assert false
+}

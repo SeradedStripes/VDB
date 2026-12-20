@@ -1,5 +1,6 @@
 module lifecycle
 
+import backup
 import concurrency
 import maintenance
 import planner
@@ -226,4 +227,34 @@ pub fn rollback_transaction(mut s Session) ! {
 	}
 	transactions.rollback(mut s.tx)
 	s.tx = unsafe { nil }
+}
+
+// Creates a verified backup artifact from the committed session database.
+// An active explicit transaction is not included in the backup.
+pub fn create_backup(mut s Session, backup_path string) !backup.BackupInfo {
+	require_open(s)!
+	s.exec_lock.lock()
+	defer {
+		s.exec_lock.unlock()
+	}
+	return backup.create(s.db, s.dir, s.wal_records, backup_path)
+}
+
+// Restores a verified backup artifact into the session directory and reloads the session database.
+// Restoring while an explicit transaction is active is rejected.
+// Callers should quiesce other writers before restoring.
+pub fn restore(mut s Session, backup_path string) !backup.RestoreInfo {
+	require_open(s)!
+	s.exec_lock.lock()
+	defer {
+		s.exec_lock.unlock()
+	}
+	if s.has_transaction() {
+		return error('cannot restore during an active transaction')
+	}
+	info := backup.restore(backup_path, s.dir)!
+	recovered := recovery.open(s.dir)!
+	s.db = recovered.db
+	s.wal_records = recovered.wal_records
+	return info
 }
