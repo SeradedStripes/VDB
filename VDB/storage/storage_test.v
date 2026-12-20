@@ -83,7 +83,7 @@ fn test_checksum_mismatch_rejected() {
 	seeded_db(dir)
 	path := os.join_path(dir, snapshot_filename)
 	mut data := os.read_bytes(path) or { panic(err.msg()) }
-	data[data.len - 1] = data[data.len - 1] ^ u8(0xff)
+	data[page_header_len + snapshot_header_len] = data[page_header_len + snapshot_header_len] ^ u8(0xff)
 	os.write_bytes(path, data) or { panic(err.msg()) }
 	assert load_err(dir).contains('checksum')
 }
@@ -186,4 +186,34 @@ fn test_check_constraints_persist() {
 		[]planner.QueryResult{}
 	}
 	assert msg.contains('check constraint')
+}
+
+fn test_multipage_snapshot_roundtrip() {
+	dir := fresh_dir('vdb_storage_multipage')
+	mut db := planner.new_database()
+	mut lines := [
+		'TABLE.CREATE items/',
+		'\tid /i64//',
+		'\tname /str//',
+		'TABLE/',
+	]
+	for i := 1; i <= 200; i++ {
+		lines << [
+			'DATA.INSERT INTO items/',
+			'\tid /i64/ = ${i}/',
+			'\tname /str/ = "item-${i}-with-a-fairly-long-name"/',
+			'DATA/',
+		]
+	}
+	p := vql.parse(prog(lines)) or { panic(err.msg()) }
+	planner.execute(mut db, p) or { panic(err.msg()) }
+	save(db, dir, 0) or { panic(err.msg()) }
+	path := os.join_path(dir, snapshot_filename)
+	assert os.file_size(path) % u64(page_size) == 0
+	assert os.file_size(path) > u64(page_size)
+	info := load_with_info(dir) or { panic(err.msg()) }
+	assert info.page_misses >= 2
+	table := info.db.tables['items'] or { panic('items table missing') }
+	assert table.rows.len == 200
+	assert table.rows[199][1].string_value == 'item-200-with-a-fairly-long-name'
 }

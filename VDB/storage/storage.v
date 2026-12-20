@@ -12,7 +12,7 @@ pub const snapshot_filename = vdb.snapshot_filename
 
 const snapshot_tmp_filename = vdb.snapshot_tmp_filename
 const snapshot_magic = 'VDBS'
-const snapshot_version = u32(1)
+const snapshot_version = u32(2)
 const snapshot_header_len = 32
 
 // A loaded snapshot plus the WAL record count it already reflects.
@@ -20,6 +20,8 @@ pub struct LoadResult {
 pub:
 	db                  planner.Database
 	wal_records_applied int
+	page_hits           int
+	page_misses         int
 }
 
 fn append_u32_le(mut buf []u8, v u32) {
@@ -485,22 +487,30 @@ fn parse_payload(payload string) !planner.Database {
 pub fn save(db planner.Database, dir string, wal_records_applied int) ! {
 	payload := serialize(db)
 	payload_bytes := payload.bytes()
-	mut buf := []u8{}
+	mut logical := []u8{}
 	for b in snapshot_magic.bytes() {
-		buf << b
+		logical << b
 	}
-	append_u32_le(mut buf, snapshot_version)
-	append_u64_le(mut buf, u64(wal_records_applied))
-	append_u64_le(mut buf, u64(payload_bytes.len))
-	append_u64_le(mut buf, fnv1a64(payload_bytes))
-	buf << payload_bytes
+	append_u32_le(mut logical, snapshot_version)
+	append_u64_le(mut logical, u64(wal_records_applied))
+	append_u64_le(mut logical, u64(payload_bytes.len))
+	append_u64_le(mut logical, fnv1a64(payload_bytes))
+	logical << payload_bytes
 	os.mkdir_all(dir, mode: 0o755)!
 	tmp_path := os.join_path(dir, snapshot_tmp_filename)
 	final_path := os.join_path(dir, snapshot_filename)
-	mut f := os.open_file(tmp_path, 'ws')!
-	f.write(buf)!
-	f.flush()
-	f.close()
+	os.write_bytes(tmp_path, []u8{})!
+	mut cache := new_page_cache(tmp_path, 16)
+	page_count := (logical.len + page_capacity - 1) / page_capacity
+	for idx := 0; idx < page_count; idx++ {
+		start := idx * page_capacity
+		mut end := start + page_capacity
+		if end > logical.len {
+			end = logical.len
+		}
+		cache.put(idx, logical[start..end].clone())!
+	}
+	cache.flush()!
 	os.rename(tmp_path, final_path)!
 }
 
@@ -515,36 +525,55 @@ pub fn load_with_info(dir string) !LoadResult {
 			wal_records_applied: 0
 		}
 	}
-	data := os.read_bytes(path)!
-	if data.len < snapshot_header_len {
+	file_size := os.file_size(path)
+	if file_size % u64(page_size) != 0 {
+		return error('corrupt snapshot: truncated page')
+	}
+	mut cache := new_page_cache(path, 16)
+	header_chunk := cache.get(0)!
+	if header_chunk.len < snapshot_header_len {
 		return error('corrupt snapshot: truncated header')
 	}
 	for i := 0; i < 4; i++ {
-		if data[i] != snapshot_magic.bytes()[i] {
+		if header_chunk[i] != snapshot_magic.bytes()[i] {
 			return error('corrupt snapshot: bad magic')
 		}
 	}
-	version := read_u32_le(data, 4)
+	version := read_u32_le(header_chunk, 4)
 	if version != snapshot_version {
 		return error('corrupt snapshot: unsupported version ${version}')
 	}
-	applied := read_u64_le(data, 8)
+	applied := read_u64_le(header_chunk, 8)
 	if applied > u64(1000000000) {
 		return error('corrupt snapshot: invalid WAL record count')
 	}
-	payload_len := read_u64_le(data, 16)
-	if payload_len != u64(data.len - snapshot_header_len) {
+	payload_len := read_u64_le(header_chunk, 16)
+	if payload_len > u64(1073741824) {
 		return error('corrupt snapshot: payload length mismatch')
 	}
-	stored_checksum := read_u64_le(data, 24)
-	payload_bytes := data[snapshot_header_len..]
+	logical_len := snapshot_header_len + int(payload_len)
+	expected_pages := (logical_len + page_capacity - 1) / page_capacity
+	actual_pages := int(file_size) / page_size
+	if actual_pages != expected_pages {
+		return error('corrupt snapshot: payload length mismatch')
+	}
+	stored_checksum := read_u64_le(header_chunk, 24)
+	mut logical := header_chunk.clone()
+	for idx := 1; idx < expected_pages; idx++ {
+		chunk := cache.get(idx)!
+		logical << chunk
+	}
+	payload_bytes := logical[snapshot_header_len..logical_len].clone()
 	if fnv1a64(payload_bytes) != stored_checksum {
 		return error('corrupt snapshot: checksum mismatch')
 	}
 	db := parse_payload(payload_bytes.bytestr())!
+	stats := cache.stats()
 	return LoadResult{
 		db:                  db
 		wal_records_applied: int(applied)
+		page_hits:           stats.hits
+		page_misses:         stats.misses
 	}
 }
 
