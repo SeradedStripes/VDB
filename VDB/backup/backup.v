@@ -129,7 +129,7 @@ pub fn create(db planner.Database, dir string, wal_records int, backup_path stri
 	append_u64_le(mut buf, fnv1a64(snapshot_bytes))
 	buf << snapshot_bytes
 	tmp_path := backup_path + '.tmp'
-	mut f := os.open_file(tmp_path, 'ws')!
+	mut f := os.open_file(tmp_path, 'ws', 0o600)!
 	f.write(buf)!
 	f.flush()
 	f.close()
@@ -166,10 +166,13 @@ pub fn restore(backup_path string, dir string) !RestoreInfo {
 	data := os.read_bytes(backup_path)!
 	info := parse_backup_bytes(data, backup_path)!
 	snapshot_bytes := embedded_snapshot(data)
-	os.mkdir_all(dir, mode: 0o755)!
+	os.mkdir_all(dir, mode: 0o700)!
 	staging := os.join_path(dir, restore_staging_dirname)
-	os.mkdir_all(staging, mode: 0o755)!
-	os.write_bytes(os.join_path(staging, vdb.snapshot_filename), snapshot_bytes)!
+	os.mkdir_all(staging, mode: 0o700)!
+	mut staged := os.open_file(os.join_path(staging, vdb.snapshot_filename), 'w', 0o600)!
+	staged.write(snapshot_bytes)!
+	staged.flush()
+	staged.close()
 	storage.load_with_info(staging) or {
 		os.rmdir_all(staging) or {}
 		return error(err.msg())
@@ -178,7 +181,7 @@ pub fn restore(backup_path string, dir string) !RestoreInfo {
 	recovery.checkpoint(live.db, dir, live.wal_records)!
 	wal.clear(dir)!
 	tmp_path := os.join_path(dir, vdb.snapshot_tmp_filename)
-	mut f := os.open_file(tmp_path, 'ws')!
+	mut f := os.open_file(tmp_path, 'ws', 0o600)!
 	f.write(snapshot_bytes)!
 	f.flush()
 	f.close()

@@ -1,6 +1,7 @@
 module config
 
 import os
+import security
 
 fn clear_env() {
 	os.unsetenv('VDB_DATA_DIR')
@@ -78,6 +79,42 @@ fn test_load_rejects_long_password() {
 	load() or {
 		clear_env()
 		assert err.msg().contains('16 to 64')
+		return
+	}
+	clear_env()
+	assert false
+}
+
+fn test_load_accepts_password_hash() {
+	clear_env()
+	hashed := security.hash_password('a-long-enough-secret', 1000) or { panic(err.msg()) }
+	os.setenv('VDB_PASSWORD_HASH', hashed, true)
+	cfg := load() or { panic(err.msg()) }
+	assert cfg.password_hash == hashed
+	assert cfg.password == ''
+	clear_env()
+}
+
+fn test_load_rejects_both_password_sources() {
+	clear_env()
+	hashed := security.hash_password('a-long-enough-secret', 1000) or { panic(err.msg()) }
+	os.setenv('VDB_PASSWORD', '1234567890123456', true)
+	os.setenv('VDB_PASSWORD_HASH', hashed, true)
+	load() or {
+		clear_env()
+		assert err.msg().contains('not both')
+		return
+	}
+	clear_env()
+	assert false
+}
+
+fn test_load_rejects_invalid_password_hash() {
+	clear_env()
+	os.setenv('VDB_PASSWORD_HASH', 'not-a-hash', true)
+	load() or {
+		clear_env()
+		assert err.msg().contains('VDB_PASSWORD_HASH')
 		return
 	}
 	clear_env()

@@ -117,7 +117,7 @@ fn (mut c BufferPool) write_page(idx int, data []u8) ! {
 		buf << u8(0)
 	}
 	mode := if os.exists(c.path) { 'r+' } else { 'ws' }
-	mut f := os.open_file(c.path, mode)!
+	mut f := os.open_file(c.path, mode, 0o600)!
 	f.write_to(u64(idx * c.page_size), buf)!
 	f.flush()
 	f.close()

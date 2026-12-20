@@ -30,3 +30,6 @@ pub const snapshot_tmp_filename = 'data.snapshot.tmp'
 
 // The write-ahead log file name inside a database directory.
 pub const wal_filename = 'data.wal'
+
+// The current client/server protocol version.
+pub const protocol_version = 1

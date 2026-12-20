@@ -44,6 +44,10 @@ fn main() {
 		boot_log.error('startup error', logging.str_field('error', err.msg()))
 		exit(1)
 	}
+	if cfg.password_hash.len > 0 {
+		server.password_hash = cfg.password_hash
+		server.password = ''
+	}
 	os.signal_opt(.int, on_signal) or {}
 	os.signal_opt(.term, on_signal) or {}
 	done := chan bool{cap: 1}

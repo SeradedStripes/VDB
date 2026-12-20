@@ -242,3 +242,12 @@ fn test_alter_schema_persists() {
 	assert out[0].rows[0][0].string_value == 'Ada Lovelace'
 	assert out[0].rows[0][1].string_value == 'n/a'
 }
+
+fn test_snapshot_permissions() {
+	dir := fresh_dir('vdb_storage_perms')
+	seeded_db(dir)
+	dir_stat := os.stat(dir) or { panic(err.msg()) }
+	assert (dir_stat.mode & 0o777) == 0o700
+	file_stat := os.stat(os.join_path(dir, snapshot_filename)) or { panic(err.msg()) }
+	assert (file_stat.mode & 0o777) == 0o600
+}

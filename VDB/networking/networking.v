@@ -9,27 +9,30 @@ import net
 import os
 import planner
 import protocol
+import security
 import sync.stdatomic
 import time
 import transactions
-import vql
+import types
 import vdb
+import vql
 
 // A TCP server driving one owned lifecycle session.
 // Connections are handled in parallel goroutines.
 // Session execution itself is serialized by the lifecycle session lock.
 pub struct Server {
 pub:
-	addr      string
-	password  string
-	policy    maintenance.CheckpointPolicy
-	metrics   &metrics.Registry
-	stop_flag &stdatomic.AtomicVal[int] = unsafe { nil }
-	listen_fd &stdatomic.AtomicVal[int] = unsafe { nil }
+	addr string
 pub mut:
-	session lifecycle.Session
-	port    int
-	logger  logging.Logger
+	password      string
+	password_hash string
+	policy        maintenance.CheckpointPolicy
+	metrics       &metrics.Registry
+	stop_flag     &stdatomic.AtomicVal[int] = unsafe { nil }
+	listen_fd     &stdatomic.AtomicVal[int] = unsafe { nil }
+	session       lifecycle.Session
+	port          int
+	logger        logging.Logger
 }
 
 // Creates a server bound to an address and a database directory.
@@ -43,6 +46,13 @@ pub fn new_server_with_policy(addr string, dir string, password string, policy m
 	return new_server_full(addr, dir, password, policy, logging.new_null_logger('net'))
 }
 
+// Creates a server authenticating against a stored password hash.
+pub fn new_server_hashed(addr string, dir string, password_hash string) !Server {
+	mut server := new_server_full(addr, dir, '', maintenance.CheckpointPolicy{}, logging.new_null_logger('net'))!
+	server.password_hash = password_hash
+	return server
+}
+
 // Creates a server with explicit policy and logger.
 pub fn new_server_full(addr string, dir string, password string, policy maintenance.CheckpointPolicy, logger logging.Logger) !Server {
 	if password.len > 0 && (password.len < vdb.password_min_len || password.len > vdb.password_max_len) {
@@ -50,15 +60,16 @@ pub fn new_server_full(addr string, dir string, password string, policy maintena
 	}
 	session := lifecycle.open(dir)!
 	return Server{
-		addr:      addr
-		password:  password
-		policy:    policy
-		session:   session
-		port:      0
-		metrics:   metrics.new_registry()
-		stop_flag: stdatomic.new_atomic(0)
-		listen_fd: stdatomic.new_atomic(-1)
-		logger:    logger
+		addr:          addr
+		password:      password
+		password_hash: ''
+		policy:        policy
+		session:       session
+		port:          0
+		metrics:       metrics.new_registry()
+		stop_flag:     stdatomic.new_atomic(0)
+		listen_fd:     stdatomic.new_atomic(-1)
+		logger:        logger
 	}
 }
 
@@ -190,22 +201,25 @@ fn (mut s Server) handle_request(text string) string {
 	return protocol.encode_success(outcomes)
 }
 
-fn password_matches(expected string, provided string) bool {
-	if expected.len != provided.len {
-		return false
+const max_auth_attempts = 5
+
+fn (s &Server) auth_required() bool {
+	return s.password.len > 0 || s.password_hash.len > 0
+}
+
+fn (s &Server) password_matches(provided string) bool {
+	if s.password_hash.len > 0 {
+		return security.verify_password(s.password_hash, provided)
 	}
-	mut diff := u8(0)
-	for i := 0; i < expected.len; i++ {
-		diff |= expected[i] ^ provided[i]
-	}
-	return diff == 0
+	return security.constant_time_equal_string(s.password, provided)
 }
 
 fn (mut s Server) handle_connection(conn &net.TcpConn) ! {
 	mut decoder := protocol.FrameDecoder{
 		buf: []u8{}
 	}
-	mut authed := s.password.len == 0
+	mut authed := !s.auth_required()
+	mut failed_attempts := 0
 	mut txn := transactions.begin(planner.new_database())
 	transactions.rollback(mut txn)
 	mut buf := []u8{len: 4096}
@@ -217,17 +231,39 @@ fn (mut s Server) handle_connection(conn &net.TcpConn) ! {
 		payloads := decoder.feed(buf[..n])!
 		for payload in payloads {
 			mut response := ''
-			if s.password.len > 0 && !authed {
+			trimmed := payload.trim_space()
+			if trimmed.starts_with('HELLO') {
+				version_text := trimmed[5..].trim_space()
+				if version_text != '${vdb.protocol_version}' {
+					s.metrics.inc_counter('protocol_mismatch_total', 1)
+					response = protocol.encode_error('unsupported protocol version ${version_text}, server speaks ${vdb.protocol_version}')
+				} else {
+					s.metrics.inc_counter('hello_total', 1)
+					response = protocol.encode_success([
+						planner.QueryResult{
+							columns: ['protocol_version']
+							rows:    [[types.from_int(vdb.protocol_version)]]
+						},
+					])
+				}
+			} else if s.auth_required() && !authed {
 				if payload.starts_with('AUTH ') {
 					provided := payload[5..]
-					if password_matches(s.password, provided) {
+					if s.password_matches(provided) {
 						authed = true
 						s.metrics.inc_counter('auth_success_total', 1)
 						s.logger.info('client authenticated')
 						response = protocol.encode_success([]planner.QueryResult{})
 					} else {
+						failed_attempts++
 						s.metrics.inc_counter('auth_failures_total', 1)
 						s.logger.warn('authentication failed')
+						if failed_attempts >= max_auth_attempts {
+							s.logger.warn('closing connection after repeated authentication failures')
+							response = protocol.encode_error('too many authentication failures')
+							conn.write(protocol.encode_frame(response))!
+							return
+						}
 						response = protocol.encode_error('authentication failed')
 					}
 				} else {
@@ -235,7 +271,7 @@ fn (mut s Server) handle_connection(conn &net.TcpConn) ! {
 					s.logger.warn('request rejected before authentication')
 					response = protocol.encode_error('authentication required')
 				}
-			} else if s.password.len > 0 && payload.starts_with('AUTH ') {
+			} else if s.auth_required() && payload.starts_with('AUTH ') {
 				response = protocol.encode_error('already authenticated')
 			} else if payload.trim_space() == 'PING' {
 				s.record_request('PING', false, 0)

@@ -148,8 +148,9 @@ fn new_store_shell(dir string, table string) &RowStore {
 pub fn new_row_store(dir string, table string) !&RowStore {
 	mut store := new_store_shell(dir, table)
 	if store.path.len > 0 {
-		os.mkdir_all(dir, mode: 0o755)!
-		os.write_bytes(store.path, []u8{})!
+		os.mkdir_all(dir, mode: 0o700)!
+		mut trunc := os.open_file(store.path, 'w', 0o600)!
+		trunc.close()
 	}
 	store.last_chunk = header_bytes(1).clone()
 	store.pool.put(0, store.last_chunk)!

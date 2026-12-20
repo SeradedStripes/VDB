@@ -491,10 +491,11 @@ pub fn save(db planner.Database, dir string, wal_records_applied int) ! {
 	append_u64_le(mut logical, u64(payload_bytes.len))
 	append_u64_le(mut logical, fnv1a64(payload_bytes))
 	logical << payload_bytes
-	os.mkdir_all(dir, mode: 0o755)!
+	os.mkdir_all(dir, mode: 0o700)!
 	tmp_path := os.join_path(dir, snapshot_tmp_filename)
 	final_path := os.join_path(dir, snapshot_filename)
-	os.write_bytes(tmp_path, []u8{})!
+	mut trunc := os.open_file(tmp_path, 'w', 0o600)!
+	trunc.close()
 	mut cache := new_page_cache(tmp_path, 16)
 	page_count := (logical.len + page_capacity - 1) / page_capacity
 	for idx := 0; idx < page_count; idx++ {

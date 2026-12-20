@@ -82,3 +82,12 @@ fn test_file_size_tracks_bytes() {
 	clear(dir) or { panic(err.msg()) }
 	assert file_size(dir) == 0
 }
+
+fn test_wal_permissions() {
+	dir := fresh_dir('vdb_wal_perms')
+	append(dir, 'x/') or { panic(err.msg()) }
+	dir_stat := os.stat(dir) or { panic(err.msg()) }
+	assert (dir_stat.mode & 0o777) == 0o700
+	file_stat := os.stat(os.join_path(dir, wal_filename)) or { panic(err.msg()) }
+	assert (file_stat.mode & 0o777) == 0o600
+}

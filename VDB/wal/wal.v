@@ -57,13 +57,13 @@ fn fnv1a64(data []u8) u64 {
 // Each record is a little-endian length, an FNV-1a checksum, and the payload bytes.
 // The file is opened in append mode with synchronous writes before returning.
 pub fn append(dir string, payload string) ! {
-	os.mkdir_all(dir, mode: 0o755)!
+	os.mkdir_all(dir, mode: 0o700)!
 	payload_bytes := payload.bytes()
 	mut buf := []u8{}
 	append_u32_le(mut buf, u32(payload_bytes.len))
 	append_u64_le(mut buf, fnv1a64(payload_bytes))
 	buf << payload_bytes
-	mut f := os.open_file(os.join_path(dir, wal_filename), 'as')!
+	mut f := os.open_file(os.join_path(dir, wal_filename), 'as', 0o600)!
 	f.write(buf)!
 	f.flush()
 	f.close()

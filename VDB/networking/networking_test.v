@@ -4,6 +4,7 @@ import lifecycle
 import net
 import os
 import protocol
+import security
 import time
 
 fn fresh_dir(name string) string {
@@ -531,4 +532,100 @@ fn test_metrics_index_skipped_counter() {
 	assert s.metrics.counter('scans_total') == 1
 	assert s.metrics.counter('index_lookups_total') == 0
 	close(mut s) or { panic(err.msg()) }
+}
+
+fn test_socket_hello_handshake() {
+	dir := fresh_dir('vdb_networking_hello')
+	mut server := new_server('127.0.0.1:0', dir, 'test-password-16') or { panic(err.msg()) }
+	done := chan bool{}
+	go run_server(mut &server, done)
+	for server.port == 0 {
+		time.sleep(10 * time.millisecond)
+	}
+	mut client := net.dial_tcp('127.0.0.1:${server.port}') or { panic(err.msg()) }
+	client.set_read_timeout(5 * time.second)
+	client.write(protocol.encode_frame('HELLO 1')) or { panic(err.msg()) }
+	resp := protocol.decode_response(read_one_frame(mut client)) or { panic(err.msg()) }
+	assert resp.ok
+	assert resp.queries[0].columns[0] == 'protocol_version'
+	assert resp.queries[0].rows[0][0].int_value == 1
+	client.write(protocol.encode_frame('HELLO 99')) or { panic(err.msg()) }
+	resp2 := protocol.decode_response(read_one_frame(mut client)) or { panic(err.msg()) }
+	assert resp2.ok == false
+	assert resp2.error_message.contains('unsupported protocol version')
+	assert server.metrics.counter('hello_total') == 1
+	assert server.metrics.counter('protocol_mismatch_total') == 1
+	client.close() or { panic(err.msg()) }
+	got := <-done
+	assert got == true
+	close(mut server) or { panic(err.msg()) }
+}
+
+fn test_socket_hashed_auth() {
+	dir := fresh_dir('vdb_networking_hashed_auth')
+	hashed := security.hash_password('hashed-secret-password', 1000) or { panic(err.msg()) }
+	mut server := new_server_hashed('127.0.0.1:0', dir, hashed) or { panic(err.msg()) }
+	done := chan bool{}
+	go run_server(mut &server, done)
+	for server.port == 0 {
+		time.sleep(10 * time.millisecond)
+	}
+	mut client := net.dial_tcp('127.0.0.1:${server.port}') or { panic(err.msg()) }
+	client.set_read_timeout(5 * time.second)
+	client.write(auth_frame('hashed-secret-password')) or { panic(err.msg()) }
+	resp := protocol.decode_response(read_one_frame(mut client)) or { panic(err.msg()) }
+	assert resp.ok
+	client.write(protocol.encode_frame('PING')) or { panic(err.msg()) }
+	ping := protocol.decode_response(read_one_frame(mut client)) or { panic(err.msg()) }
+	assert ping.ok
+	client.close() or { panic(err.msg()) }
+	got := <-done
+	assert got == true
+	close(mut server) or { panic(err.msg()) }
+}
+
+fn read_frame_or_empty(mut conn &net.TcpConn) string {
+	mut dec := protocol.FrameDecoder{
+		buf: []u8{}
+	}
+	mut buf := []u8{len: 4096}
+	for {
+		n := conn.read(mut buf) or { return '' }
+		if n == 0 {
+			return ''
+		}
+		payloads := dec.feed(buf[..n]) or { return '' }
+		if payloads.len > 0 {
+			return payloads[0]
+		}
+	}
+	return ''
+}
+
+fn test_socket_auth_attempt_limit() {
+	dir := fresh_dir('vdb_networking_auth_limit')
+	mut server := new_server('127.0.0.1:0', dir, 'test-password-16') or { panic(err.msg()) }
+	done := chan bool{}
+	go run_server(mut &server, done)
+	for server.port == 0 {
+		time.sleep(10 * time.millisecond)
+	}
+	mut client := net.dial_tcp('127.0.0.1:${server.port}') or { panic(err.msg()) }
+	client.set_read_timeout(5 * time.second)
+	mut last := ''
+	for i := 0; i < max_auth_attempts; i++ {
+		client.write(auth_frame('wrong-password-16')) or { panic(err.msg()) }
+		last = read_frame_or_empty(mut client)
+	}
+	assert last.len > 0
+	final := protocol.decode_response(last) or { panic(err.msg()) }
+	assert final.ok == false
+	assert final.error_message.contains('too many authentication failures')
+	closed := read_frame_or_empty(mut client)
+	assert closed == ''
+	client.close() or { panic(err.msg()) }
+	got := <-done
+	assert got == true
+	assert server.metrics.counter('auth_failures_total') == max_auth_attempts
+	close(mut server) or { panic(err.msg()) }
 }
