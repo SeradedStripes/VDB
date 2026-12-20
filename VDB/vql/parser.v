@@ -332,6 +332,74 @@ fn (mut p Parser) make_cursor(line SourceLine) Cursor {
 	}
 }
 
+fn (mut c Cursor) parse_column_constraints(mut col ColumnDef) ! {
+	typ := col.typ
+	name := col.name
+	mut seen_primary := false
+	mut seen_unique := false
+	mut seen_not_null := false
+	mut seen_null := false
+	mut seen_default := false
+	for c.peek_kind() == .word {
+		word := c.peek_text()
+		if word == 'PRIMARY' {
+			if seen_primary {
+				return error('line ${c.num}: duplicate PRIMARY KEY constraint on column ${name}')
+			}
+			if seen_null {
+				return error('line ${c.num}: primary key column ${name} cannot be NULL')
+			}
+			c.next_tok()!
+			c.expect_word('KEY')!
+			col.primary_key = true
+			col.nullable = false
+			seen_primary = true
+		} else if word == 'UNIQUE' {
+			if seen_unique {
+				return error('line ${c.num}: duplicate UNIQUE constraint on column ${name}')
+			}
+			c.next_tok()!
+			col.unique = true
+			seen_unique = true
+		} else if word == 'NOT' {
+			if seen_not_null {
+				return error('line ${c.num}: duplicate NOT NULL constraint on column ${name}')
+			}
+			if seen_null {
+				return error('line ${c.num}: column ${name} cannot be both NULL and NOT NULL')
+			}
+			c.next_tok()!
+			c.expect_word('NULL')!
+			col.nullable = false
+			seen_not_null = true
+		} else if word == 'NULL' {
+			if seen_not_null {
+				return error('line ${c.num}: column ${name} cannot be both NULL and NOT NULL')
+			}
+			if seen_primary {
+				return error('line ${c.num}: primary key column ${name} cannot be NULL')
+			}
+			c.next_tok()!
+			col.nullable = true
+			seen_null = true
+		} else if word == 'CHECK' {
+			c.next_tok()!
+			check_cond := c.parse_condition()!
+			col.checks << check_cond
+		} else if word == 'DEFAULT' {
+			if seen_default {
+				return error('line ${c.num}: duplicate DEFAULT constraint on column ${name}')
+			}
+			c.next_tok()!
+			col.default_value = c.parse_literal(typ)!
+			col.has_default = true
+			seen_default = true
+		} else {
+			break
+		}
+	}
+}
+
 fn (mut p Parser) parse_create_block(base int) !Statement {
 	header := p.lines[p.pos]
 	mut hc := p.make_cursor(header)
@@ -373,69 +441,7 @@ fn (mut p Parser) parse_create_block(base int) !Statement {
 			name: name
 			typ:  typ
 		}
-		mut seen_primary := false
-		mut seen_unique := false
-		mut seen_not_null := false
-		mut seen_null := false
-		mut seen_default := false
-		for c.peek_kind() == .word {
-			word := c.peek_text()
-			if word == 'PRIMARY' {
-				if seen_primary {
-					return error('line ${line.num}: duplicate PRIMARY KEY constraint on column ${name}')
-				}
-				if seen_null {
-					return error('line ${line.num}: primary key column ${name} cannot be NULL')
-				}
-				c.next_tok()!
-				c.expect_word('KEY')!
-				col.primary_key = true
-				col.nullable = false
-				seen_primary = true
-			} else if word == 'UNIQUE' {
-				if seen_unique {
-					return error('line ${line.num}: duplicate UNIQUE constraint on column ${name}')
-				}
-				c.next_tok()!
-				col.unique = true
-				seen_unique = true
-			} else if word == 'NOT' {
-				if seen_not_null {
-					return error('line ${line.num}: duplicate NOT NULL constraint on column ${name}')
-				}
-				if seen_null {
-					return error('line ${line.num}: column ${name} cannot be both NULL and NOT NULL')
-				}
-				c.next_tok()!
-				c.expect_word('NULL')!
-				col.nullable = false
-				seen_not_null = true
-			} else if word == 'NULL' {
-				if seen_not_null {
-					return error('line ${line.num}: column ${name} cannot be both NULL and NOT NULL')
-				}
-				if seen_primary {
-					return error('line ${line.num}: primary key column ${name} cannot be NULL')
-				}
-				c.next_tok()!
-				col.nullable = true
-				seen_null = true
-			} else if word == 'CHECK' {
-				c.next_tok()!
-				check_cond := c.parse_condition()!
-				col.checks << check_cond
-			} else if word == 'DEFAULT' {
-				if seen_default {
-					return error('line ${line.num}: duplicate DEFAULT constraint on column ${name}')
-				}
-				c.next_tok()!
-				col.default_value = c.parse_literal(typ)!
-				col.has_default = true
-				seen_default = true
-			} else {
-				break
-			}
-		}
+		c.parse_column_constraints(mut col)!
 		c.expect_kind(.slash, 'separate terminator')!
 		c.expect_end()!
 		if col.primary_key {
@@ -882,6 +888,58 @@ fn (mut p Parser) parse_tx_block(base int) !Statement {
 	})
 }
 
+fn (mut p Parser) parse_alter_line(line SourceLine) !Statement {
+	mut c := p.make_cursor(line)
+	c.expect_word('TABLE')!
+	c.expect_kind(.dot, "'.'")!
+	c.expect_word('ALTER')!
+	table := c.expect_ident()!
+	action := c.next_tok()!
+	if action.kind != .word {
+		return error('line ${line.num}: expected ALTER action but found ${describe_token(action)}')
+	}
+	if action.text == 'ADD' {
+		c.expect_word('COLUMN')!
+		name := c.expect_ident()!
+		typ := c.parse_type_marker()!
+		mut col := ColumnDef{
+			name: name
+			typ:  typ
+		}
+		c.parse_column_constraints(mut col)!
+		c.expect_kind(.slash, 'separate terminator')!
+		c.expect_end()!
+		return Statement(AddColumn{
+			table:  table
+			column: col
+		})
+	}
+	if action.text == 'DROP' {
+		c.expect_word('COLUMN')!
+		column := c.expect_ident()!
+		c.expect_kind(.slash, "'/' terminator")!
+		c.expect_end()!
+		return Statement(DropColumn{
+			table:  table
+			column: column
+		})
+	}
+	if action.text == 'RENAME' {
+		c.expect_word('COLUMN')!
+		old_name := c.expect_ident()!
+		c.expect_word('TO')!
+		new_name := c.expect_ident()!
+		c.expect_kind(.slash, "'/' terminator")!
+		c.expect_end()!
+		return Statement(RenameColumn{
+			table:    table
+			old_name: old_name
+			new_name: new_name
+		})
+	}
+	return error('line ${line.num}: unknown TABLE ALTER action ${action.text}, expected ADD, DROP, or RENAME')
+}
+
 fn (mut p Parser) parse_top_instruction() !Statement {
 	line := p.lines[p.pos]
 	if line.indent != 0 {
@@ -906,7 +964,12 @@ fn (mut p Parser) parse_top_instruction() !Statement {
 			p.pos++
 			return stmt
 		}
-		return error('line ${line.num}: unknown TABLE opcode ${op}, expected CREATE, DESCRIBE, or DROP')
+		if op == 'ALTER' {
+			stmt := p.parse_alter_line(line)!
+			p.pos++
+			return stmt
+		}
+		return error('line ${line.num}: unknown TABLE opcode ${op}, expected CREATE, DESCRIBE, DROP, or ALTER')
 	}
 	if ns == 'DATA' {
 		return p.parse_data_instruction(0)

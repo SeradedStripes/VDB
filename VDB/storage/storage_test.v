@@ -220,3 +220,25 @@ fn test_multipage_snapshot_roundtrip() {
 	assert located.len == 200
 	assert located[199].values[1].string_value == 'item-200-with-a-fairly-long-name'
 }
+
+fn test_alter_schema_persists() {
+	dir := fresh_dir('vdb_storage_alter')
+	mut db := seeded_db(dir)
+	p := vql.parse(prog([
+		'TABLE.ALTER users ADD COLUMN nick /str/ NOT NULL DEFAULT "n/a"/',
+		'TABLE.ALTER users RENAME COLUMN name TO full_name/',
+		'TABLE.ALTER users DROP COLUMN active/',
+	])) or { panic(err.msg()) }
+	planner.execute(mut db, p) or { panic(err.msg()) }
+	save(db, dir, 0) or { panic(err.msg()) }
+	loaded := load(dir) or { panic(err.msg()) }
+	table := loaded.tables['users'] or { panic('users table missing') }
+	assert table.columns.len == 4
+	assert table.columns[1].name == 'full_name'
+	assert table.columns[3].name == 'nick'
+	mut loaded_mut := loaded
+	q := vql.parse('DATA.QUERY full_name, nick FROM users/') or { panic(err.msg()) }
+	out := planner.execute(mut loaded_mut, q) or { panic(err.msg()) }
+	assert out[0].rows[0][0].string_value == 'Ada Lovelace'
+	assert out[0].rows[0][1].string_value == 'n/a'
+}

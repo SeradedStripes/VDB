@@ -691,3 +691,65 @@ fn test_order_by_with_aggregates_rejected() {
 fn test_duplicate_aggregate_rejected() {
 	assert parse_err('DATA.QUERY SUM age, SUM age FROM users/').contains('duplicate aggregate')
 }
+
+fn test_alter_statements_parse_and_print() {
+	input := prog([
+		'TABLE.ALTER users ADD COLUMN email /str/ UNIQUE NOT NULL DEFAULT "n/a"/',
+		'TABLE.ALTER users DROP COLUMN nick/',
+		'TABLE.ALTER users RENAME COLUMN name TO full_name/',
+	])
+	p := must_parse(input)
+	assert p.statements.len == 3
+	if p.statements[0] is AddColumn {
+		added := p.statements[0] as AddColumn
+		assert added.table == 'users'
+		assert added.column.name == 'email'
+		assert added.column.unique == true
+		assert added.column.has_default == true
+	} else {
+		assert false
+	}
+	if p.statements[1] is DropColumn {
+		assert (p.statements[1] as DropColumn).column == 'nick'
+	} else {
+		assert false
+	}
+	if p.statements[2] is RenameColumn {
+		renamed := p.statements[2] as RenameColumn
+		assert renamed.old_name == 'name'
+		assert renamed.new_name == 'full_name'
+	} else {
+		assert false
+	}
+	assert program_to_vql(p) == input
+}
+
+fn test_alter_add_default_type_mismatch_rejected() {
+	assert parse_err('TABLE.ALTER users ADD COLUMN bad /str/ DEFAULT 1/').contains('string literal')
+}
+
+fn test_alter_unknown_action_rejected() {
+	assert parse_err('TABLE.ALTER users MODIFY COLUMN id /i64//').contains('unknown TABLE ALTER action')
+}
+
+fn test_alter_add_missing_column_keyword_rejected() {
+	assert parse_err('TABLE.ALTER users ADD id /i64//').contains('COLUMN')
+}
+
+fn rename_condition_helper(cond Condition, old_name string, new_name string) Condition {
+	return rename_condition_column(cond, old_name, new_name)
+}
+
+fn test_rename_condition_column_rewrites_groups() {
+	cond := must_parse_query_condition('(age /i64/ >= 18 AND name /str/ == "a") OR age /i64/ < 5')
+	renamed := rename_condition_helper(cond, 'age', 'years')
+	text := condition_to_vql(renamed)
+	assert text.contains('years /i64/ >= 18')
+	assert text.contains('years /i64/ < 5')
+	assert text.contains('name /str/ == "a"')
+	assert !text.contains('age ')
+}
+
+fn must_parse_query_condition(text string) Condition {
+	return parse_condition_text(text) or { panic(err.msg()) }
+}

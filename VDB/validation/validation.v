@@ -38,6 +38,21 @@ fn agg_func_name(func vql.AggFunc) string {
 	return name
 }
 
+fn condition_references_column(cond vql.Condition, name string) bool {
+	for node in cond.nodes {
+		if node is vql.Comparison {
+			if node.column == name {
+				return true
+			}
+		} else if node is vql.GroupCondition {
+			if condition_references_column(node.cond, name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 fn find_column(schema []vql.ColumnDef, name string) ?vql.ColumnDef {
 	for col in schema {
 		if col.name == name {
@@ -199,6 +214,112 @@ fn validate_statement(stmt vql.Statement, mut catalog map[string][]vql.ColumnDef
 			}
 		}
 		indexes = kept_indexes.clone()
+		return
+	}
+	if stmt is vql.AddColumn {
+		schema := require_table(catalog, stmt.table)!
+		col := stmt.column
+		for existing in schema {
+			if existing.name == col.name {
+				return error('column ${col.name} already exists in table ${stmt.table}')
+			}
+			if col.primary_key && existing.primary_key {
+				return error('multiple primary keys in table ${stmt.table}')
+			}
+		}
+		if col.nullable && col.primary_key {
+			return error('primary key column ${col.name} cannot be NULL')
+		}
+		if col.has_default {
+			lit := col.default_value or {
+				return error('column ${col.name} in table ${stmt.table} has a default flag without a value')
+			}
+			if lit.typ != col.typ {
+				return error('type mismatch for column ${col.name} in table ${stmt.table}: expected ${type_name(col.typ)}, found ${type_name(lit.typ)}')
+			}
+		}
+		mut extended := schema.clone()
+		extended << col
+		for check in col.checks {
+			validate_condition(check, extended, stmt.table)!
+		}
+		catalog[stmt.table] = extended
+		return
+	}
+	if stmt is vql.DropColumn {
+		schema := require_table(catalog, stmt.table)!
+		mut found := false
+		for existing in schema {
+			if existing.name == stmt.column {
+				found = true
+				if existing.primary_key {
+					return error('cannot drop primary key column ${stmt.column} in table ${stmt.table}')
+				}
+			}
+			for check in existing.checks {
+				if condition_references_column(check, stmt.column) {
+					return error('cannot drop column ${stmt.column}, it is referenced by a check constraint on ${existing.name}')
+				}
+			}
+		}
+		if !found {
+			return error('unknown column ${stmt.column} in table ${stmt.table}')
+		}
+		if schema.len <= 1 {
+			return error('cannot drop the only column ${stmt.column} in table ${stmt.table}')
+		}
+		for existing_index in indexes {
+			if existing_index.table == stmt.table && existing_index.column == stmt.column {
+				return error('cannot drop column ${stmt.column}, index ${existing_index.name} depends on it')
+			}
+		}
+		mut kept := []vql.ColumnDef{}
+		for existing in schema {
+			if existing.name != stmt.column {
+				kept << existing
+			}
+		}
+		catalog[stmt.table] = kept
+		return
+	}
+	if stmt is vql.RenameColumn {
+		schema := require_table(catalog, stmt.table)!
+		mut found := false
+		for existing in schema {
+			if existing.name == stmt.new_name {
+				return error('column ${stmt.new_name} already exists in table ${stmt.table}')
+			}
+			if existing.name == stmt.old_name {
+				found = true
+			}
+		}
+		if !found {
+			return error('unknown column ${stmt.old_name} in table ${stmt.table}')
+		}
+		mut renamed := []vql.ColumnDef{}
+		for existing in schema {
+			mut col := existing
+			if col.name == stmt.old_name {
+				col = col.with_name(stmt.new_name)
+			}
+			mut checks := []vql.Condition{}
+			for check in col.checks {
+				checks << vql.rename_condition_column(check, stmt.old_name, stmt.new_name)
+			}
+			col = col.with_checks(checks)
+			renamed << col
+		}
+		catalog[stmt.table] = renamed
+		for idx, existing_index in indexes {
+			if existing_index.table == stmt.table && existing_index.column == stmt.old_name {
+				indexes[idx] = vql.CreateIndex{
+					name:   existing_index.name
+					table:  existing_index.table
+					column: stmt.new_name
+					kind:   existing_index.kind
+				}
+			}
+		}
 		return
 	}
 	if stmt is vql.CreateIndex {

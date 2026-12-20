@@ -188,6 +188,36 @@ fn statement_lines(stmt Statement, indent int) []string {
 	if stmt is DropTable {
 		return ['${prefix}TABLE.DROP ${stmt.table} CONFIRM/']
 	}
+	if stmt is AddColumn {
+		col := stmt.column
+		mut cline := '${prefix}TABLE.ALTER ${stmt.table} ADD COLUMN ${col.name} /${syntax_type_name(col.typ)}/'
+		if col.primary_key {
+			cline += ' PRIMARY KEY'
+		}
+		if col.unique {
+			cline += ' UNIQUE'
+		}
+		if col.nullable {
+			cline += ' NULL'
+		} else {
+			cline += ' NOT NULL'
+		}
+		if col.has_default {
+			default_lit := col.default_value or { Literal{ typ: col.typ } }
+			cline += ' DEFAULT ${literal_text(default_lit)}'
+		}
+		for check in col.checks {
+			cline += ' CHECK ${condition_text(check)}'
+		}
+		cline += '/'
+		return [cline]
+	}
+	if stmt is DropColumn {
+		return ['${prefix}TABLE.ALTER ${stmt.table} DROP COLUMN ${stmt.column}/']
+	}
+	if stmt is RenameColumn {
+		return ['${prefix}TABLE.ALTER ${stmt.table} RENAME COLUMN ${stmt.old_name} TO ${stmt.new_name}/']
+	}
 	if stmt is CreateIndex {
 		mut line := '${prefix}INDEX.CREATE ${stmt.name} ON ${stmt.table} (${stmt.column})'
 		if stmt.kind == IndexKind.btree {

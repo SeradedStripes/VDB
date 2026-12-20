@@ -495,3 +495,43 @@ fn test_aggregate_order_limit_equivalence() {
 	assert total[0].rows[0][1].int_value == expected_max
 	lifecycle.close(mut s) or { panic(err.msg()) }
 }
+
+fn test_alter_end_to_end() {
+	dir := fresh_dir('vdb_integration_alter')
+	mut s := lifecycle.open(dir) or { panic(err.msg()) }
+	_ = lifecycle.execute_text(mut s, prog([
+		'TABLE.CREATE users/',
+		'\tid /i64/ PRIMARY KEY NOT NULL/',
+		'\tname /str/ NOT NULL/',
+		'TABLE/',
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'\tname /str/ = "Ada"/',
+		'DATA/',
+	])) or { panic(err.msg()) }
+	_ = lifecycle.execute_text(mut s, 'TABLE.ALTER users ADD COLUMN age /i64/ NOT NULL DEFAULT 18/') or {
+		panic(err.msg())
+	}
+	_ = lifecycle.execute_text(mut s, 'TABLE.ALTER users RENAME COLUMN name TO full_name/') or {
+		panic(err.msg())
+	}
+	_ = lifecycle.execute_text(mut s, prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 2/',
+		'\tfull_name /str/ = "Bo"/',
+		'\tage /i64/ = 30/',
+		'DATA/',
+	])) or { panic(err.msg()) }
+	lifecycle.close(mut s) or { panic(err.msg()) }
+	mut reopened := lifecycle.open(dir) or { panic(err.msg()) }
+	out := lifecycle.execute_text(mut reopened, 'DATA.QUERY full_name, age FROM users ORDER BY id/') or {
+		panic(err.msg())
+	}
+	assert out[0].columns == ['full_name', 'age']
+	assert out[0].rows.len == 2
+	assert out[0].rows[0][0].string_value == 'Ada'
+	assert out[0].rows[0][1].int_value == 18
+	assert out[0].rows[1][0].string_value == 'Bo'
+	assert out[0].rows[1][1].int_value == 30
+	lifecycle.close(mut reopened) or { panic(err.msg()) }
+}

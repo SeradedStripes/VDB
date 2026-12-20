@@ -185,6 +185,31 @@ pub enum IndexKind {
 	btree
 }
 
+// A TABLE.ALTER ... ADD COLUMN instruction.
+// The added column uses the same constraints as a TABLE.CREATE column.
+pub struct AddColumn {
+pub:
+	table  string
+	column ColumnDef
+}
+
+// A TABLE.ALTER ... DROP COLUMN instruction.
+// The dropped column must not be indexed and must not be the only column.
+pub struct DropColumn {
+pub:
+	table  string
+	column string
+}
+
+// A TABLE.ALTER ... RENAME COLUMN instruction.
+// Index definitions and check conditions referencing the old name are rewritten.
+pub struct RenameColumn {
+pub:
+	table    string
+	old_name string
+	new_name string
+}
+
 // An INDEX.CREATE instruction.
 // The index name is unique across the whole database.
 pub struct CreateIndex {
@@ -223,6 +248,9 @@ pub type Statement = CreateTable
 	| Delete
 	| Describe
 	| DropTable
+	| AddColumn
+	| DropColumn
+	| RenameColumn
 	| CreateIndex
 	| DropIndex
 	| TxBlock
@@ -231,4 +259,57 @@ pub type Statement = CreateTable
 pub struct Program {
 pub:
 	statements []Statement
+}
+
+// Returns a copy of the condition with every reference to old_name renamed to new_name.
+// Group conditions are renamed recursively.
+pub fn rename_condition_column(cond Condition, old_name string, new_name string) Condition {
+	mut nodes := []CondNode{}
+	for node in cond.nodes {
+		if node is Comparison {
+			col_name := if node.column == old_name { new_name } else { node.column }
+			nodes << CondNode(Comparison{
+				column: col_name
+				typ:    node.typ
+				op:     node.op
+				value:  node.value
+			})
+		} else if node is GroupCondition {
+			nodes << CondNode(GroupCondition{
+				cond: rename_condition_column(node.cond, old_name, new_name)
+			})
+		}
+	}
+	return Condition{
+		nodes: nodes
+		joins: cond.joins.clone()
+	}
+}
+
+// Returns a copy of the column with a new name.
+pub fn (c ColumnDef) with_name(name string) ColumnDef {
+	return ColumnDef{
+		name:          name
+		typ:           c.typ
+		primary_key:   c.primary_key
+		unique:        c.unique
+		nullable:      c.nullable
+		has_default:   c.has_default
+		default_value: c.default_value
+		checks:        c.checks.clone()
+	}
+}
+
+// Returns a copy of the column with new check conditions.
+pub fn (c ColumnDef) with_checks(checks []Condition) ColumnDef {
+	return ColumnDef{
+		name:          c.name
+		typ:           c.typ
+		primary_key:   c.primary_key
+		unique:        c.unique
+		nullable:      c.nullable
+		has_default:   c.has_default
+		default_value: c.default_value
+		checks:        checks
+	}
 }

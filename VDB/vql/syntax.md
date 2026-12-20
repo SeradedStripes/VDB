@@ -122,6 +122,32 @@ TABLE.CREATE users/
 TABLE/
 ```
 
+## TABLE.ALTER
+
+`TABLE.ALTER` is a single-line instruction with three actions.
+`TABLE.ALTER table_name ADD COLUMN name /type/ CONSTRAINT.../` appends a column.
+The added column accepts the same constraints as a `TABLE.CREATE` column.
+Adding a column to a table with existing rows requires a `DEFAULT` unless the column is nullable.
+Existing rows are filled with the default value, or the typed zero value for a nullable column.
+Adding a column that already exists is a validation error.
+Adding a `PRIMARY KEY` column when a primary key already exists is a validation error.
+Adding a `UNIQUE` or `PRIMARY KEY` column whose filled values collide is an execution error.
+`TABLE.ALTER table_name DROP COLUMN name/` removes a column.
+Dropping the only column is a validation error.
+Dropping a primary key column is a validation error.
+Dropping a column referenced by an index or a check condition is a validation error.
+`TABLE.ALTER table_name RENAME COLUMN old_name TO new_name/` renames a column.
+Renaming onto an existing column name is a validation error.
+Renaming rewrites index definitions and check conditions that reference the old name.
+ALTER instructions are not allowed inside a transaction block in Milestone 1.
+An ALTER statement is atomic: any failure leaves the table unchanged.
+
+```text
+TABLE.ALTER users ADD COLUMN email /str/ UNIQUE NOT NULL DEFAULT "n/a"/
+TABLE.ALTER users DROP COLUMN nick/
+TABLE.ALTER users RENAME COLUMN name TO full_name/
+```
+
 ## TABLE.DESCRIBE
 
 `TABLE.DESCRIBE` is a single-line instruction.
@@ -329,7 +355,7 @@ Validation does not execute any instruction.
 
 ```text
 program        := instruction+
-instruction    := table_create | table_describe | table_drop
+instruction    := table_create | table_describe | table_drop | table_alter
                   | data_insert | data_query | data_update | data_delete
                   | index_create | index_drop | tx_block
 table_create   := 'TABLE.CREATE' ident '/' column_def+ 'TABLE' '/'
@@ -337,6 +363,7 @@ column_def     := ident '/' type '/' constraint* '/'
 constraint     := 'PRIMARY' 'KEY' | 'UNIQUE' | 'NOT' 'NULL' | 'NULL' | 'DEFAULT' literal | 'CHECK' condition
 table_describe := 'TABLE.DESCRIBE' ident '/'
 table_drop     := 'TABLE.DROP' ident 'CONFIRM' '/'
+table_alter    := 'TABLE.ALTER' ident ('ADD' 'COLUMN' column_def | 'DROP' 'COLUMN' ident | 'RENAME' 'COLUMN' ident 'TO' ident) '/'
 data_insert    := 'DATA.INSERT' 'INTO' ident '/' typed_assign_line+ 'DATA' '/'
 typed_assign_line := ident '/' type '/' '=' literal '/'
 data_query     := 'DATA.QUERY' select 'FROM' ident where_opt group_opt order_opt limit_opt '/'

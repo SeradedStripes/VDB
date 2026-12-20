@@ -791,3 +791,122 @@ fn test_statistics_cache_follows_version_changes() {
 	assert second[0].used_index == false
 	assert second[0].rows.len == 100
 }
+
+fn test_alter_add_column_fills_rows() {
+	mut db := new_database()
+	seed_three(mut db)
+	_ = exec(mut db, 'TABLE.ALTER users ADD COLUMN nick /str/ NOT NULL DEFAULT "n/a"/')
+	out := exec(mut db, 'DATA.QUERY nick FROM users/')
+	assert out[0].rows.len == 3
+	for row in out[0].rows {
+		assert row[0].string_value == 'n/a'
+	}
+	_ = exec(mut db, prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 4/',
+		'\tname /str/ = "Di"/',
+		'\tage /i64/ = 20/',
+		'\tactive /bool/ = true/',
+		'\tscore /f64/ = 2.0/',
+		'\tnick /str/ = "d"/',
+		'DATA/',
+	]))
+	out2 := exec(mut db, 'DATA.QUERY nick FROM users WHERE id /i64/ == 4/')
+	assert out2[0].rows[0][0].string_value == 'd'
+}
+
+fn test_alter_add_nullable_column_fills_zero() {
+	mut db := new_database()
+	seed_three(mut db)
+	_ = exec(mut db, 'TABLE.ALTER users ADD COLUMN note /str/ NULL/')
+	out := exec(mut db, 'DATA.QUERY note FROM users/')
+	assert out[0].rows[0][0].string_value == ''
+}
+
+fn test_alter_add_required_column_without_default_fails_atomically() {
+	mut db := new_database()
+	seed_three(mut db)
+	assert exec_err(mut db, 'TABLE.ALTER users ADD COLUMN req /i64/ NOT NULL/').contains('without a DEFAULT')
+	out := exec(mut db, 'DATA.QUERY ALL FROM users/')
+	assert out[0].columns.len == 5
+}
+
+fn test_alter_add_unique_column_with_duplicate_default_fails() {
+	mut db := new_database()
+	seed_three(mut db)
+	assert exec_err(mut db, 'TABLE.ALTER users ADD COLUMN tag /str/ UNIQUE NOT NULL DEFAULT "same"/').contains('unique constraint')
+	out := exec(mut db, 'DATA.QUERY ALL FROM users/')
+	assert out[0].columns.len == 5
+}
+
+fn test_alter_add_column_on_empty_table_without_default() {
+	mut db := new_database()
+	_ = exec(mut db, prog([
+		'TABLE.CREATE empty/',
+		'\tid /i64//',
+		'TABLE/',
+	]))
+	_ = exec(mut db, 'TABLE.ALTER empty ADD COLUMN req /i64/ NOT NULL/')
+	out := exec(mut db, 'TABLE.DESCRIBE empty/')
+	assert out.len == 0
+}
+
+fn test_alter_drop_column_removes_values() {
+	mut db := new_database()
+	seed_three(mut db)
+	_ = exec(mut db, 'TABLE.ALTER users DROP COLUMN score/')
+	out := exec(mut db, 'DATA.QUERY ALL FROM users/')
+	assert out[0].columns.len == 4
+	assert 'score' !in out[0].columns
+	assert out[0].rows[0][0].int_value == 1
+	assert out[0].rows[0][3].bool_value == true
+}
+
+fn test_alter_rename_column_keeps_data_and_index() {
+	mut db := new_database()
+	seed_three(mut db)
+	_ = exec(mut db, 'INDEX.CREATE users_age ON users (age)/')
+	_ = exec(mut db, 'TABLE.ALTER users RENAME COLUMN age TO years/')
+	out := exec(mut db, 'DATA.QUERY years FROM users WHERE years /i64/ == 44/')
+	assert out[0].used_index == true
+	assert out[0].rows.len == 1
+	assert out[0].rows[0][0].int_value == 44
+	assert exec_err(mut db, 'INDEX.DROP users_age/').len == 0
+}
+
+fn test_alter_rename_updates_check_conditions() {
+	mut db := new_database()
+	_ = exec(mut db, prog([
+		'TABLE.CREATE t/',
+		'\tage /i64/ NOT NULL CHECK age /i64/ >= 0/',
+		'TABLE/',
+	]))
+	_ = exec(mut db, 'TABLE.ALTER t RENAME COLUMN age TO years/')
+	_ = exec(mut db, prog([
+		'DATA.INSERT INTO t/',
+		'\tyears /i64/ = 5/',
+		'DATA/',
+	]))
+	assert exec_err(mut db, prog([
+		'DATA.INSERT INTO t/',
+		'\tyears /i64/ = -1/',
+		'DATA/',
+	])).contains('check constraint')
+}
+
+fn test_alter_then_insert_uses_new_schema() {
+	mut db := new_database()
+	seed_three(mut db)
+	_ = exec(mut db, 'TABLE.ALTER users DROP COLUMN score/')
+	_ = exec(mut db, prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 4/',
+		'\tname /str/ = "Di"/',
+		'\tage /i64/ = 20/',
+		'\tactive /bool/ = false/',
+		'DATA/',
+	]))
+	out := exec(mut db, 'DATA.QUERY ALL FROM users WHERE id /i64/ == 4/')
+	assert out[0].rows.len == 1
+	assert out[0].rows[0].len == 4
+}

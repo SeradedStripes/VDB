@@ -491,3 +491,25 @@ pub fn (h BTreeIndex) clone_btree() BTreeIndex {
 		root:       clone_node(h.root)
 	}
 }
+
+// Returns a copy of the index bound to a new column name.
+pub fn (h HashIndex) with_column(column string) HashIndex {
+	return HashIndex{
+		name:    h.name
+		table:   h.table
+		column:  column
+		entries: h.entries.clone()
+	}
+}
+
+// Returns a copy of the index bound to a new column name.
+// The copied tree shares no mutable state with the original after a clone.
+pub fn (h BTreeIndex) with_column(column string) BTreeIndex {
+	return BTreeIndex{
+		name:       h.name
+		table:      h.table
+		column:     column
+		min_degree: h.min_degree
+		root:       h.root
+	}
+}

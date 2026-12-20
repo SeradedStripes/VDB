@@ -55,6 +55,18 @@ fn record_statement_sets(stmt vql.Statement, mut txn Transaction) {
 		txn.write_set = record_table(txn.write_set, stmt.table)
 		return
 	}
+	if stmt is vql.AddColumn {
+		txn.write_set = record_table(txn.write_set, stmt.table)
+		return
+	}
+	if stmt is vql.DropColumn {
+		txn.write_set = record_table(txn.write_set, stmt.table)
+		return
+	}
+	if stmt is vql.RenameColumn {
+		txn.write_set = record_table(txn.write_set, stmt.table)
+		return
+	}
 	if stmt is vql.CreateIndex {
 		txn.write_set = record_table(txn.write_set, stmt.table)
 		return

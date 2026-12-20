@@ -10,9 +10,9 @@ import vql
 // One in-memory table with a fixed column schema and ordered rows.
 pub struct Table {
 pub:
-	name    string
-	columns []vql.ColumnDef
+	name string
 pub mut:
+	columns        []vql.ColumnDef
 	row_store      &RowStore = unsafe { nil }
 	version        u64
 	indexes        map[string]indexing.HashIndex
@@ -1156,6 +1156,143 @@ fn execute_drop_index(stmt vql.DropIndex, mut db Database) ! {
 	return error('unknown index ${stmt.name}')
 }
 
+fn execute_add_column(stmt vql.AddColumn, mut db Database) ! {
+	mut table := get_table(db, stmt.table)!
+	col := stmt.column
+	for existing in table.columns {
+		if existing.name == col.name {
+			return error('column ${col.name} already exists in table ${stmt.table}')
+		}
+	}
+	mut candidates := []RowUpdate{}
+	mut cursor := table.row_store.cursor()
+	for {
+		has_more, located_row := cursor.next()!
+		if !has_more {
+			break
+		}
+		mut new_values := located_row.values.clone()
+		if col.has_default {
+			default_lit := col.default_value or { vql.Literal{ typ: col.typ } }
+			new_values << literal_to_value(default_lit)
+		} else if col.nullable {
+			new_values << zero_value(col.typ)
+		} else {
+			return error('cannot add NOT NULL column ${col.name} without a DEFAULT to table ${stmt.table} with existing rows')
+		}
+		candidates << RowUpdate{
+			row_id: located_row.row_id
+			old:    located_row.values
+			new:    new_values
+		}
+	}
+	mut extended_schema := table.columns.clone()
+	extended_schema << col
+	for ci, existing_col in extended_schema {
+		if !existing_col.unique && !existing_col.primary_key {
+			continue
+		}
+		mut seen := map[string]bool{}
+		for cand in candidates {
+			key := types.encode(cand.new[ci])
+			if key in seen {
+				return error('unique constraint violated for column ${existing_col.name} in table ${stmt.table}')
+			}
+			seen[key] = true
+		}
+	}
+	for cand in candidates {
+		for check in col.checks {
+			if !eval_condition(check, extended_schema, cand.new, stmt.table)! {
+				return error('check constraint violated for column ${col.name} in table ${stmt.table}')
+			}
+		}
+	}
+	table.columns = extended_schema
+	for cand in candidates {
+		table.row_store.update(cand.row_id, cand.new)!
+	}
+	table.version++
+	db.tables[stmt.table] = table
+}
+
+fn execute_drop_column(stmt vql.DropColumn, mut db Database) ! {
+	mut table := get_table(db, stmt.table)!
+	drop_idx := column_index(table.columns, stmt.column)
+	if drop_idx < 0 {
+		return error('unknown column ${stmt.column} in table ${stmt.table}')
+	}
+	if table.columns.len <= 1 {
+		return error('cannot drop the only column ${stmt.column} in table ${stmt.table}')
+	}
+	mut kept := []vql.ColumnDef{}
+	for ci, col in table.columns {
+		if ci != drop_idx {
+			kept << col
+		}
+	}
+	mut ids := []i64{}
+	mut cursor := table.row_store.cursor()
+	for {
+		has_more, located_row := cursor.next()!
+		if !has_more {
+			break
+		}
+		ids << located_row.row_id
+	}
+	for row_id in ids {
+		values := table.row_store.get(row_id)!
+		mut new_values := []types.Value{}
+		for vi, value in values {
+			if vi != drop_idx {
+				new_values << value
+			}
+		}
+		table.row_store.update(row_id, new_values)!
+	}
+	table.columns = kept
+	table.version++
+	db.tables[stmt.table] = table
+}
+
+fn execute_rename_column(stmt vql.RenameColumn, mut db Database) ! {
+	mut table := get_table(db, stmt.table)!
+	if column_index(table.columns, stmt.old_name) < 0 {
+		return error('unknown column ${stmt.old_name} in table ${stmt.table}')
+	}
+	if column_index(table.columns, stmt.new_name) >= 0 {
+		return error('column ${stmt.new_name} already exists in table ${stmt.table}')
+	}
+	mut renamed := []vql.ColumnDef{}
+	for existing in table.columns {
+		mut col := existing
+		if col.name == stmt.old_name {
+			col = col.with_name(stmt.new_name)
+		}
+		mut checks := []vql.Condition{}
+		for check in col.checks {
+			checks << vql.rename_condition_column(check, stmt.old_name, stmt.new_name)
+		}
+		col = col.with_checks(checks)
+		renamed << col
+	}
+	table.columns = renamed
+	for key in table.indexes.keys() {
+		idx := table.indexes[key] or { continue }
+		if idx.column == stmt.old_name {
+			table.indexes[key] = idx.with_column(stmt.new_name)
+		}
+	}
+	for key in table.sorted_indexes.keys() {
+		idx := table.sorted_indexes[key] or { continue }
+		if idx.column == stmt.old_name {
+			table.sorted_indexes[key] = idx.with_column(stmt.new_name)
+		}
+	}
+	table.version++
+	db.tables[stmt.table] = table
+}
+
 fn execute_statement(stmt vql.Statement, mut db Database, mut outcomes []QueryResult) ! {
 	if stmt is vql.CreateTable {
 		execute_create(stmt, mut db)!
@@ -1179,6 +1316,18 @@ fn execute_statement(stmt vql.Statement, mut db Database, mut outcomes []QueryRe
 	}
 	if stmt is vql.Describe {
 		get_table(db, stmt.table)!
+		return
+	}
+	if stmt is vql.AddColumn {
+		execute_add_column(stmt, mut db)!
+		return
+	}
+	if stmt is vql.DropColumn {
+		execute_drop_column(stmt, mut db)!
+		return
+	}
+	if stmt is vql.RenameColumn {
+		execute_rename_column(stmt, mut db)!
 		return
 	}
 	if stmt is vql.CreateIndex {

@@ -302,3 +302,52 @@ fn test_aggregate_type_rules() {
 fn test_order_by_unknown_column() {
 	assert validate_err('DATA.QUERY ALL FROM users ORDER BY nope/', users_catalog()).contains('unknown column')
 }
+
+fn test_alter_add_column_rules() {
+	catalog := users_catalog()
+	must_validate('TABLE.ALTER users ADD COLUMN nick /str/ NULL/', catalog)
+	assert validate_err('TABLE.ALTER users ADD COLUMN id /i64//', catalog).contains('already exists')
+	pk_catalog := {
+		'pets': [
+			vql.ColumnDef{
+				name:        'id'
+				typ:         vql.ValType.int
+				primary_key: true
+			},
+			vql.ColumnDef{
+				name: 'name'
+				typ:  vql.ValType.string
+			},
+		]
+	}
+	assert validate_err('TABLE.ALTER pets ADD COLUMN other /i64/ PRIMARY KEY/', pk_catalog).contains('multiple primary keys')
+	assert validate_err('TABLE.ALTER users ADD COLUMN bad /i64/ CHECK nope /i64/ > 0/', catalog).contains('unknown column')
+	assert validate_err('TABLE.ALTER ghosts ADD COLUMN nick /str/ NULL/', catalog).contains('unknown table')
+}
+
+fn test_alter_drop_column_rules() {
+	catalog := users_catalog()
+	must_validate('TABLE.ALTER users DROP COLUMN name/', catalog)
+	assert validate_err('TABLE.ALTER users DROP COLUMN nope/', catalog).contains('unknown column')
+	assert validate_err('TABLE.ALTER ghosts DROP COLUMN name/', catalog).contains('unknown table')
+	with_index := [
+		vql.CreateIndex{
+			name:   'users_name'
+			table:  'users'
+			column: 'name'
+		},
+	]
+	p := vql.parse('TABLE.ALTER users DROP COLUMN name/') or { panic(err.msg()) }
+	validate_with_indexes(p, catalog, with_index) or {
+		assert err.msg().contains('depends on it')
+		return
+	}
+	assert false
+}
+
+fn test_alter_rename_column_rules() {
+	catalog := users_catalog()
+	must_validate('TABLE.ALTER users RENAME COLUMN name TO nick/', catalog)
+	assert validate_err('TABLE.ALTER users RENAME COLUMN name TO age/', catalog).contains('already exists')
+	assert validate_err('TABLE.ALTER users RENAME COLUMN nope TO other/', catalog).contains('unknown column')
+}
