@@ -629,3 +629,29 @@ fn test_socket_auth_attempt_limit() {
 	assert server.metrics.counter('auth_failures_total') == max_auth_attempts
 	close(mut server) or { panic(err.msg()) }
 }
+
+fn test_drain_waits_for_active_connections() {
+	dir := fresh_dir('vdb_networking_drain')
+	mut server := new_server('127.0.0.1:0', dir, 'test-password-16') or { panic(err.msg()) }
+	done := chan bool{}
+	go run_server_forever(mut &server, done)
+	for server.port == 0 {
+		time.sleep(10 * time.millisecond)
+	}
+	mut client := net.dial_tcp('127.0.0.1:${server.port}') or { panic(err.msg()) }
+	client.set_read_timeout(5 * time.second)
+	mut waited := 0
+	for server.active_count() == 0 && waited < 500 {
+		time.sleep(10 * time.millisecond)
+		waited++
+	}
+	assert server.active_count() == 1
+	assert server.wait_drained(100) == false
+	client.close() or { panic(err.msg()) }
+	assert server.wait_drained(5000) == true
+	assert server.active_count() == 0
+	server.stop()
+	got := <-done
+	assert got == true
+	close(mut server) or { panic(err.msg()) }
+}

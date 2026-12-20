@@ -16,6 +16,7 @@ pub:
 	password_hash   string
 	max_wal_records int
 	max_wal_bytes   u64
+	lock_timeout_ms int
 }
 
 // Raw unvalidated settings gathered from env and file sources.
@@ -28,6 +29,7 @@ mut:
 	password_hash   string
 	max_wal_records string
 	max_wal_bytes   string
+	lock_timeout_ms string
 }
 
 fn is_decimal(text string) bool {
@@ -50,6 +52,7 @@ fn raw_from_env() RawSettings {
 		password_hash:   os.getenv('VDB_PASSWORD_HASH')
 		max_wal_records: os.getenv('VDB_MAX_WAL_RECORDS')
 		max_wal_bytes:   os.getenv('VDB_MAX_WAL_BYTES')
+		lock_timeout_ms: os.getenv('VDB_LOCK_TIMEOUT_MS')
 	}
 }
 
@@ -81,6 +84,7 @@ pub fn parse_config_text(text string) !RawSettings {
 			'password_hash' { raw.password_hash = value }
 			'max_wal_records' { raw.max_wal_records = value }
 			'max_wal_bytes' { raw.max_wal_bytes = value }
+			'lock_timeout_ms' { raw.lock_timeout_ms = value }
 			else { return error('line ${line_no}: unknown config key ${key}') }
 		}
 	}
@@ -107,6 +111,9 @@ fn merge_settings(base RawSettings, over RawSettings) RawSettings {
 	}
 	if over.max_wal_bytes.len > 0 {
 		merged.max_wal_bytes = over.max_wal_bytes
+	}
+	if over.lock_timeout_ms.len > 0 {
+		merged.lock_timeout_ms = over.lock_timeout_ms
 	}
 	return merged
 }
@@ -141,6 +148,15 @@ fn finalize(raw RawSettings) !Config {
 		cfg = Config{
 			...cfg
 			max_wal_bytes: raw.max_wal_bytes.u64()
+		}
+	}
+	if raw.lock_timeout_ms.len > 0 {
+		if !is_decimal(raw.lock_timeout_ms) {
+			return error('lock_timeout_ms must be a non-negative integer')
+		}
+		cfg = Config{
+			...cfg
+			lock_timeout_ms: raw.lock_timeout_ms.int()
 		}
 	}
 	if cfg.data_dir.len == 0 {

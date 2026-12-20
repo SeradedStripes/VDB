@@ -13,6 +13,7 @@ Exactly one of `VDB_PASSWORD` or `VDB_PASSWORD_HASH` is required.
 | `VDB_LISTEN_ADDR` | `127.0.0.1:7680` | TCP listen address |
 | `VDB_MAX_WAL_RECORDS` | `0` | WAL record count that triggers compaction when set |
 | `VDB_MAX_WAL_BYTES` | `0` | WAL byte size that triggers compaction when set |
+| `VDB_LOCK_TIMEOUT_MS` | `0` | Milliseconds to wait for the data directory lock held by another process |
 | `VDB_CONFIG` | unset | Path to a config file whose entries override the environment |
 
 ## Config file
@@ -28,6 +29,16 @@ The recognised keys are `data_dir`, `listen_addr`, `password`, `password_hash`, 
 listen_addr = 0.0.0.0:7680
 max_wal_records = 1000
 ```
+
+## Zero-downtime handoff
+
+A database directory is protected by a filesystem lock.
+Only one process can hold it at a time.
+For a rolling restart, start the new process first with `VDB_LOCK_TIMEOUT_MS` set (for example `30000`).
+The new process waits for the lock while the old process drains.
+Send `SIGTERM` to the old process: it stops accepting, drains in-flight connections (up to 10 seconds), checkpoints, and releases the lock.
+The waiting process then acquires the lock and starts serving.
+Connections already accepted by the old process finish normally; new connections during the gap queue in the kernel backlog only while a listener is open, so keep the handoff gap short.
 
 ## Hot reload
 

@@ -22,20 +22,21 @@ import vql
 // Session execution itself is serialized by the lifecycle session lock.
 pub struct Server {
 pub mut:
-	addr             string
-	restart_flag     &stdatomic.AtomicVal[int] = unsafe { nil }
-	pending_listener &net.TcpListener          = unsafe { nil }
-	pending_addr     string
-	pending_port     int
-	password         string
-	password_hash    string
-	policy           maintenance.CheckpointPolicy
-	metrics          &metrics.Registry
-	stop_flag        &stdatomic.AtomicVal[int] = unsafe { nil }
-	listen_fd        &stdatomic.AtomicVal[int] = unsafe { nil }
-	session          lifecycle.Session
-	port             int
-	logger           logging.Logger
+	addr               string
+	restart_flag       &stdatomic.AtomicVal[int] = unsafe { nil }
+	pending_listener   &net.TcpListener          = unsafe { nil }
+	pending_addr       string
+	pending_port       int
+	active_connections &stdatomic.AtomicVal[int] = unsafe { nil }
+	password           string
+	password_hash      string
+	policy             maintenance.CheckpointPolicy
+	metrics            &metrics.Registry
+	stop_flag          &stdatomic.AtomicVal[int] = unsafe { nil }
+	listen_fd          &stdatomic.AtomicVal[int] = unsafe { nil }
+	session            lifecycle.Session
+	port               int
+	logger             logging.Logger
 }
 
 // Creates a server bound to an address and a database directory.
@@ -56,6 +57,25 @@ pub fn new_server_hashed(addr string, dir string, password_hash string) !Server 
 	return server
 }
 
+// Creates a server from an already opened session.
+// The server takes ownership of the session and closes it through close.
+pub fn new_server_from_session(addr string, session lifecycle.Session, policy maintenance.CheckpointPolicy, logger logging.Logger) !Server {
+	return Server{
+		addr:               addr
+		password:           ''
+		password_hash:      ''
+		policy:             policy
+		session:            session
+		port:               0
+		metrics:            metrics.new_registry()
+		stop_flag:          stdatomic.new_atomic(0)
+		listen_fd:          stdatomic.new_atomic(-1)
+		restart_flag:       stdatomic.new_atomic(0)
+		active_connections: stdatomic.new_atomic(0)
+		logger:             logger
+	}
+}
+
 // Creates a server with explicit policy and logger.
 pub fn new_server_full(addr string, dir string, password string, policy maintenance.CheckpointPolicy, logger logging.Logger) !Server {
 	if password.len > 0 && (password.len < vdb.password_min_len || password.len > vdb.password_max_len) {
@@ -63,17 +83,18 @@ pub fn new_server_full(addr string, dir string, password string, policy maintena
 	}
 	session := lifecycle.open(dir)!
 	return Server{
-		addr:          addr
-		password:      password
-		password_hash: ''
-		policy:        policy
-		session:       session
-		port:          0
-		metrics:       metrics.new_registry()
-		stop_flag:     stdatomic.new_atomic(0)
-		listen_fd:     stdatomic.new_atomic(-1)
-		restart_flag:  stdatomic.new_atomic(0)
-		logger:        logger
+		addr:               addr
+		password:           password
+		password_hash:      ''
+		policy:             policy
+		session:            session
+		port:               0
+		metrics:            metrics.new_registry()
+		stop_flag:          stdatomic.new_atomic(0)
+		listen_fd:          stdatomic.new_atomic(-1)
+		restart_flag:       stdatomic.new_atomic(0)
+		active_connections: stdatomic.new_atomic(0)
+		logger:             logger
 	}
 }
 
@@ -120,6 +141,24 @@ pub fn (s &Server) stop() {
 	if old != -1 {
 		os.fd_close(old)
 	}
+}
+
+// Returns the number of connection handlers currently running.
+pub fn (s &Server) active_count() int {
+	return s.active_connections.load()
+}
+
+// Waits until every connection handler has finished or the timeout expires.
+// Returns true when no handlers remain.
+pub fn (s &Server) wait_drained(timeout_ms int) bool {
+	deadline := time.now().add(time.millisecond * timeout_ms)
+	for s.active_connections.load() > 0 {
+		if time.now() > deadline {
+			return false
+		}
+		time.sleep(10 * time.millisecond)
+	}
+	return true
 }
 
 // Closes the server session, checkpointing the database.
@@ -363,12 +402,14 @@ fn (mut s Server) handle_connection(conn &net.TcpConn) ! {
 fn connection_worker(s &Server, conn &net.TcpConn, done chan bool) {
 	s.handle_connection(conn) or {}
 	conn.close() or {}
+	s.active_connections.sub(1)
 	done <- true
 }
 
 fn connection_worker_detached(s &Server, conn &net.TcpConn) {
 	s.handle_connection(conn) or {}
 	conn.close() or {}
+	s.active_connections.sub(1)
 }
 
 // Serves the given number of connections in parallel and then returns.
@@ -391,6 +432,7 @@ pub fn (mut s Server) serve(max_connections int) ! {
 			break
 		}
 		mut conn := listener.accept() or { break }
+		s.active_connections.add(1)
 		go connection_worker(&s, conn, done)
 	}
 	for ci := 0; ci < max_connections; ci++ {
@@ -436,6 +478,7 @@ pub fn (mut s Server) serve_forever() ! {
 		mut conn := listener.accept() or {
 			continue
 		}
+		s.active_connections.add(1)
 		go connection_worker_detached(&s, conn)
 	}
 	stopped := s.stop_flag.load() == 1

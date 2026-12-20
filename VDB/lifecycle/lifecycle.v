@@ -3,15 +3,19 @@ module lifecycle
 import backup
 import concurrency
 import maintenance
+import os
+import os.filelock
 import planner
 import recovery
 import sync
+import time
 import transactions
 import vql
 
 // An owned database session bound to one directory.
 // Sessions must be obtained from open or open_with_registry.
 // Execution, checkpoint, and close are serialized by the session lock.
+// A filesystem lock on the directory prevents a second process from opening it.
 pub struct Session {
 pub:
 	dir string
@@ -22,7 +26,11 @@ pub mut:
 	exec_lock   &sync.Mutex               = unsafe { nil }
 	registry    &concurrency.DirRegistry  = unsafe { nil }
 	tx          &transactions.Transaction = unsafe { nil }
+	dir_lock    filelock.FileLock
 }
+
+// The sidecar lock file name inside a database directory.
+pub const lock_filename = '.lock'
 
 fn require_open(s Session) ! {
 	if !s.opened {
@@ -41,13 +49,36 @@ pub fn open(dir string) !Session {
 // Opening a directory already registered in the given registry is an error.
 // A failed recovery releases the directory registration again.
 pub fn open_with_registry(dir string, mut registry &concurrency.DirRegistry) !Session {
+	return open_with_lock_timeout(dir, mut registry, 0)
+}
+
+// Opens a database directory, waiting up to lock_timeout_ms for a cross-process lock.
+// A zero timeout fails immediately when another process holds the directory.
+// Waiting is intended for deployments where a new process starts before the old one exits.
+pub fn open_with_lock_timeout(dir string, mut registry &concurrency.DirRegistry, lock_timeout_ms int) !Session {
 	if dir.len == 0 {
 		return error('database directory must not be empty')
 	}
 	if !registry.try_acquire(dir) {
 		return error('database ${dir} is already open')
 	}
+	os.mkdir_all(dir, mode: 0o700) or {
+		registry.release(dir)
+		return error('cannot create database directory ${dir}: ${err.msg()}')
+	}
+	mut dir_lock := filelock.new(os.join_path(dir, lock_filename))
+	mut locked := false
+	if lock_timeout_ms > 0 {
+		locked = dir_lock.wait_acquire(time.millisecond * lock_timeout_ms)
+	} else {
+		locked = dir_lock.try_acquire()
+	}
+	if !locked {
+		registry.release(dir)
+		return error('database ${dir} is already open')
+	}
 	result := recovery.open(dir) or {
+		dir_lock.release()
 		registry.release(dir)
 		return error(err.msg())
 	}
@@ -58,6 +89,7 @@ pub fn open_with_registry(dir string, mut registry &concurrency.DirRegistry) !Se
 		opened:      true
 		exec_lock:   concurrency.new_mutex()
 		registry:    registry
+		dir_lock:    dir_lock
 	}
 }
 
@@ -140,6 +172,7 @@ pub fn close(mut s Session) ! {
 	recovery.checkpoint(s.db, s.dir, s.wal_records)!
 	s.tx = unsafe { nil }
 	s.opened = false
+	_ = s.dir_lock.release()
 	s.registry.release(s.dir)
 }
 

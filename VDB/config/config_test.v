@@ -178,3 +178,19 @@ fn test_load_missing_config_file_rejected() {
 	clear_env()
 	assert false
 }
+
+fn test_load_reads_lock_timeout() {
+	clear_env()
+	os.setenv('VDB_PASSWORD', '1234567890123456', true)
+	os.setenv('VDB_LOCK_TIMEOUT_MS', '2500', true)
+	cfg := load() or { panic(err.msg()) }
+	assert cfg.lock_timeout_ms == 2500
+	os.setenv('VDB_LOCK_TIMEOUT_MS', 'nope', true)
+	load() or {
+		clear_env()
+		assert err.msg().contains('lock_timeout_ms')
+		return
+	}
+	clear_env()
+	assert false
+}

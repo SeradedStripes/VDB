@@ -1,6 +1,8 @@
 module main
 
+import concurrency
 import config
+import lifecycle
 import logging
 import maintenance
 import networking
@@ -57,11 +59,17 @@ fn main() {
 		max_wal_records: cfg.max_wal_records
 		max_wal_bytes:   cfg.max_wal_bytes
 	}
-	mut server := networking.new_server_full(cfg.listen_addr, cfg.data_dir, cfg.password,
-		policy, boot_log.child('net')) or {
+	mut registry := concurrency.new_registry()
+	session := lifecycle.open_with_lock_timeout(cfg.data_dir, mut registry, cfg.lock_timeout_ms) or {
 		boot_log.error('startup error', logging.str_field('error', err.msg()))
 		exit(1)
 	}
+	mut net_log := boot_log.child('net')
+	mut server := networking.new_server_from_session(cfg.listen_addr, session, policy, net_log) or {
+		boot_log.error('startup error', logging.str_field('error', err.msg()))
+		exit(1)
+	}
+	server.password = cfg.password
 	if cfg.password_hash.len > 0 {
 		server.password_hash = cfg.password_hash
 		server.password = ''
@@ -90,6 +98,11 @@ fn main() {
 	}
 	boot_log.info('shutdown signal received')
 	server.stop()
+	if server.wait_drained(10000) {
+		boot_log.info('connections drained')
+	} else {
+		boot_log.warn('drain timeout', logging.int_field('active', server.active_count()))
+	}
 	_ = <-done
 	networking.close(mut server) or {
 		boot_log.error('shutdown error', logging.str_field('error', err.msg()))

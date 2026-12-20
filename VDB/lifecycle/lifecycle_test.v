@@ -2,10 +2,12 @@ module lifecycle
 
 import concurrency
 import maintenance
+import memory
 import os
 import planner
 import recovery
 import storage
+import time
 import transactions
 import vql
 
@@ -129,7 +131,8 @@ fn test_failed_open_then_retry_succeeds() {
 	close(mut s) or { panic(err.msg()) }
 	path := os.join_path(dir, storage.snapshot_filename)
 	mut data := os.read_bytes(path) or { panic(err.msg()) }
-	data[data.len - 1] = data[data.len - 1] ^ u8(0xff)
+	payload_offset := memory.page_header_len + 40
+	data[payload_offset] = data[payload_offset] ^ u8(0xff)
 	os.write_bytes(path, data) or { panic(err.msg()) }
 	open(dir) or {
 		assert err.msg().contains('corrupt snapshot')
@@ -462,4 +465,50 @@ fn test_restore_during_transaction_rejected() {
 		return
 	}
 	assert false
+}
+
+fn test_cross_registry_double_open_rejected_by_file_lock() {
+	dir := fresh_dir('vdb_lifecycle_file_lock')
+	mut s1 := open(dir) or { panic(err.msg()) }
+	open(dir) or {
+		assert err.msg().contains('already open')
+		close(mut s1) or { panic(err.msg()) }
+		mut s2 := open(dir) or { panic(err.msg()) }
+		close(mut s2) or { panic(err.msg()) }
+		return
+	}
+	assert false
+}
+
+fn test_lock_wait_times_out() {
+	dir := fresh_dir('vdb_lifecycle_lock_wait')
+	mut s1 := open(dir) or { panic(err.msg()) }
+	mut registry := concurrency.new_registry()
+	open_with_lock_timeout(dir, mut registry, 150) or {
+		assert err.msg().contains('already open')
+		close(mut s1) or { panic(err.msg()) }
+		return
+	}
+	assert false
+}
+
+fn handoff_worker(dir string, mut reg &concurrency.DirRegistry, ch chan bool) {
+	mut session := open_with_lock_timeout(dir, mut reg, 5000) or {
+		ch <- false
+		return
+	}
+	ch <- true
+	close(mut session) or {}
+}
+
+fn test_lock_wait_succeeds_after_release() {
+	dir := fresh_dir('vdb_lifecycle_lock_handoff')
+	mut s1 := open(dir) or { panic(err.msg()) }
+	mut registry := concurrency.new_registry()
+	waited := chan bool{cap: 1}
+	go handoff_worker(dir, mut registry, waited)
+	time.sleep(300 * time.millisecond)
+	close(mut s1) or { panic(err.msg()) }
+	got := <-waited
+	assert got == true
 }
