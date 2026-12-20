@@ -47,7 +47,13 @@ fi
 
 version=${tag#v}
 version_file=VDB/v.mod
+constants_file=VDB/vdb/vdb.v
 current_version=$(sed -n "s/^[[:space:]]*version: '\\([^']*\\)'/\\1/p" "$version_file")
+constants_version=$(sed -n "s/^pub const version = '\([^']*\)'/\1/p" "$constants_file")
+if [ "$constants_version" != "$current_version" ]; then
+	echo "version in ${constants_file} does not match ${version_file}" >&2
+	exit 1
+fi
 if ! printf '%s\n' "$current_version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
 	echo "could not read version from ${version_file}" >&2
 	exit 1
@@ -77,9 +83,17 @@ fi
 
 chmod --reference="$version_file" "$tmp_file" 2>/dev/null || chmod 0644 "$tmp_file"
 mv "$tmp_file" "$version_file"
+
+sed -E "s/^pub const version = '[^']*'/pub const version = '${version}'/" "$constants_file" > "$tmp_file"
+if ! grep -q "^pub const version = '${version}'$" "$tmp_file"; then
+	echo "could not update the version constant in ${constants_file}" >&2
+	exit 1
+fi
+chmod --reference="$constants_file" "$tmp_file" 2>/dev/null || chmod 0644 "$tmp_file"
+mv "$tmp_file" "$constants_file"
 trap - EXIT INT TERM
 
-git add "$version_file"
+git add "$version_file" "$constants_file"
 git commit -m "Bump version to ${version}"
 git tag --annotate "$tag" --message "Release ${tag}"
 git push --atomic "$remote" "HEAD:refs/heads/${branch}" "refs/tags/${tag}"

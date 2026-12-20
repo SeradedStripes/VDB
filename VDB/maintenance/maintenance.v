@@ -4,6 +4,7 @@ import os
 import planner
 import recovery
 import wal
+import vdb
 
 // Policy controlling when WAL compaction should run.
 // A zero value for a field disables that threshold.
@@ -38,7 +39,7 @@ pub fn compact(db planner.Database, dir string, wal_records int) !int {
 // Removes WAL and snapshot files from a directory when they exist.
 // This is intended for controlled local cleanup, not normal runtime operation.
 pub fn remove_durable_files(dir string) ! {
-	snapshot := os.join_path(dir, 'data.snapshot')
+	snapshot := os.join_path(dir, vdb.snapshot_filename)
 	if os.exists(snapshot) {
 		os.rm(snapshot)!
 	}

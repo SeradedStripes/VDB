@@ -4,9 +4,10 @@ import logging
 import metrics
 import time
 import types
+import vdb
 
 // The VDB version reported by diagnostic snapshots.
-pub const version = '0.0.1'
+pub const version = vdb.version
 
 // A point-in-time diagnostic snapshot of a metrics registry.
 pub struct Snapshot {

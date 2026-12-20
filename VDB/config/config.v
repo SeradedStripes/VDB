@@ -1,6 +1,7 @@
 module config
 
 import os
+import vdb
 
 fn is_decimal(text string) bool {
 	if text.len == 0 {
@@ -17,8 +18,8 @@ fn is_decimal(text string) bool {
 // Runtime settings for the VDB server process.
 pub struct Config {
 pub:
-	data_dir        string = './vdb_data'
-	listen_addr     string = '127.0.0.1:7680'
+	data_dir        string = vdb.default_data_dir
+	listen_addr     string = vdb.default_listen_addr
 	password        string
 	max_wal_records int
 	max_wal_bytes   u64
@@ -80,8 +81,8 @@ pub fn load() !Config {
 	if cfg.listen_addr.len == 0 {
 		return error('VDB_LISTEN_ADDR must not be empty')
 	}
-	if cfg.password.len < 16 || cfg.password.len > 64 {
-		return error('VDB_PASSWORD must be 16 to 64 characters')
+	if cfg.password.len < vdb.password_min_len || cfg.password.len > vdb.password_max_len {
+		return error('VDB_PASSWORD must be ${vdb.password_min_len} to ${vdb.password_max_len} characters')
 	}
 	return cfg
 }

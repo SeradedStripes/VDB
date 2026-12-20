@@ -4,11 +4,12 @@ import os
 import planner
 import types
 import vql
+import vdb
 
 // The file name of the snapshot inside a database directory.
-pub const snapshot_filename = 'data.snapshot'
+pub const snapshot_filename = vdb.snapshot_filename
 
-const snapshot_tmp_filename = 'data.snapshot.tmp'
+const snapshot_tmp_filename = vdb.snapshot_tmp_filename
 const snapshot_magic = 'VDBS'
 const snapshot_version = u32(1)
 const snapshot_header_len = 32

@@ -1,9 +1,10 @@
 module wal
 
 import os
+import vdb
 
 // The file name of the write-ahead log inside a database directory.
-pub const wal_filename = 'data.wal'
+pub const wal_filename = vdb.wal_filename
 
 const record_header_len = 12
 

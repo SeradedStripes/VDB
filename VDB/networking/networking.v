@@ -11,6 +11,7 @@ import planner
 import protocol
 import sync.stdatomic
 import time
+import vdb
 
 // A TCP server driving one owned lifecycle session.
 // Connections are handled in parallel goroutines.
@@ -42,8 +43,8 @@ pub fn new_server_with_policy(addr string, dir string, password string, policy m
 
 // Creates a server with explicit policy and logger.
 pub fn new_server_full(addr string, dir string, password string, policy maintenance.CheckpointPolicy, logger logging.Logger) !Server {
-	if password.len > 0 && (password.len < 16 || password.len > 64) {
-		return error('password must be 16 to 64 characters')
+	if password.len > 0 && (password.len < vdb.password_min_len || password.len > vdb.password_max_len) {
+		return error('password must be ${vdb.password_min_len} to ${vdb.password_max_len} characters')
 	}
 	session := lifecycle.open(dir)!
 	return Server{
