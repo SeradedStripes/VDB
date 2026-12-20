@@ -14,6 +14,7 @@ pub mut:
 	rows           [][]types.Value
 	row_ids        []i64
 	next_row_id    i64
+	version        u64
 	indexes        map[string]indexing.HashIndex
 	sorted_indexes map[string]indexing.BTreeIndex
 }
@@ -60,6 +61,7 @@ pub fn clone_database(db Database) Database {
 			rows:           rows
 			row_ids:        table.row_ids.clone()
 			next_row_id:    table.next_row_id
+			version:        table.version
 			indexes:        indexes
 			sorted_indexes: sorted_indexes
 		}
@@ -539,6 +541,7 @@ fn execute_insert(stmt vql.Insert, mut db Database) ! {
 	table.row_ids << row_id
 	index_add_all(mut table, row_id, row)
 	table.rows << row
+	table.version++
 	db.tables[stmt.table] = table
 }
 
@@ -656,6 +659,7 @@ fn execute_update(stmt vql.Update, mut db Database) ! {
 			index_add_all(mut table, table.row_ids[ri], table.rows[ri])
 		}
 	}
+	table.version++
 	db.tables[stmt.table] = table
 }
 
@@ -675,6 +679,7 @@ fn execute_delete(stmt vql.Delete, mut db Database) ! {
 	}
 	table.rows = kept
 	table.row_ids = kept_ids
+	table.version++
 	db.tables[stmt.table] = table
 }
 
@@ -695,6 +700,7 @@ fn execute_create_index(stmt vql.CreateIndex, mut db Database) ! {
 	} else {
 		table.indexes[stmt.name] = indexing.build(stmt.name, stmt.table, stmt.column, col_idx, table.rows, table.row_ids)
 	}
+	table.version++
 	db.tables[stmt.table] = table
 }
 
@@ -703,11 +709,13 @@ fn execute_drop_index(stmt vql.DropIndex, mut db Database) ! {
 		mut table := db.tables[table_name] or { continue }
 		if stmt.name in table.indexes {
 			table.indexes.delete(stmt.name)
+			table.version++
 			db.tables[table_name] = table
 			return
 		}
 		if stmt.name in table.sorted_indexes {
 			table.sorted_indexes.delete(stmt.name)
+			table.version++
 			db.tables[table_name] = table
 			return
 		}

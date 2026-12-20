@@ -237,3 +237,109 @@ fn test_compact_if_needed_by_record_count() {
 	assert ran2 == false
 	close(mut s) or { panic(err.msg()) }
 }
+
+fn test_explicit_transaction_commit_persists() {
+	dir := fresh_dir('vdb_lifecycle_tx_commit')
+	mut s := open(dir) or { panic(err.msg()) }
+	_ = exec_text(mut s, prog([
+		'TABLE.CREATE users/',
+		'\tid /i64//',
+		'\tname /str//',
+		'TABLE/',
+	]))
+	begin_transaction(mut s) or { panic(err.msg()) }
+	assert s.has_transaction()
+	_ = exec_text(mut s, prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'\tname /str/ = "Ada"/',
+		'DATA/',
+	]))
+	inside := exec_text(mut s, 'DATA.QUERY name FROM users/')
+	assert inside[0].rows.len == 1
+	recovered := recovery.open(dir) or { panic(err.msg()) }
+	mut recovered_db := recovered.db
+	q := vql.parse('DATA.QUERY name FROM users/') or { panic(err.msg()) }
+	outside := planner.execute(mut recovered_db, q) or { panic(err.msg()) }
+	assert outside[0].rows.len == 0
+	commit_transaction(mut s) or { panic(err.msg()) }
+	assert !s.has_transaction()
+	close(mut s) or { panic(err.msg()) }
+	mut s2 := open(dir) or { panic(err.msg()) }
+	out2 := exec_text(mut s2, 'DATA.QUERY name FROM users/')
+	assert out2[0].rows.len == 1
+	assert out2[0].rows[0][0].string_value == 'Ada'
+	close(mut s2) or { panic(err.msg()) }
+}
+
+fn test_explicit_transaction_rollback_discards() {
+	dir := fresh_dir('vdb_lifecycle_tx_rollback')
+	mut s := open(dir) or { panic(err.msg()) }
+	_ = exec_text(mut s, prog([
+		'TABLE.CREATE users/',
+		'\tid /i64//',
+		'TABLE/',
+	]))
+	begin_transaction(mut s) or { panic(err.msg()) }
+	_ = exec_text(mut s, prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'DATA/',
+	]))
+	rollback_transaction(mut s) or { panic(err.msg()) }
+	assert !s.has_transaction()
+	out := exec_text(mut s, 'DATA.QUERY ALL FROM users/')
+	assert out[0].rows.len == 0
+	close(mut s) or { panic(err.msg()) }
+}
+
+fn test_explicit_transaction_conflict_aborts() {
+	dir := fresh_dir('vdb_lifecycle_tx_conflict')
+	mut s := open(dir) or { panic(err.msg()) }
+	_ = exec_text(mut s, prog([
+		'TABLE.CREATE users/',
+		'\tid /i64//',
+		'TABLE/',
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'DATA/',
+	]))
+	begin_transaction(mut s) or { panic(err.msg()) }
+	_ = exec_text(mut s, prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 2/',
+		'DATA/',
+	]))
+	direct := vql.parse(prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 3/',
+		'DATA/',
+	])) or { panic(err.msg()) }
+	planner.execute(mut s.db, direct) or { panic(err.msg()) }
+	mut msg := ''
+	commit_transaction(mut s) or {
+		msg = err.msg()
+	}
+	assert msg.contains('transaction conflict')
+	assert !s.has_transaction()
+	out := exec_text(mut s, 'DATA.QUERY ALL FROM users/')
+	assert out[0].rows.len == 2
+	close(mut s) or { panic(err.msg()) }
+}
+
+fn test_transaction_state_errors() {
+	dir := fresh_dir('vdb_lifecycle_tx_errors')
+	mut s := open(dir) or { panic(err.msg()) }
+	commit_transaction(mut s) or {
+		assert err.msg().contains('no active transaction')
+	}
+	rollback_transaction(mut s) or {
+		assert err.msg().contains('no active transaction')
+	}
+	begin_transaction(mut s) or { panic(err.msg()) }
+	begin_transaction(mut s) or {
+		assert err.msg().contains('already active')
+	}
+	rollback_transaction(mut s) or { panic(err.msg()) }
+	close(mut s) or { panic(err.msg()) }
+}

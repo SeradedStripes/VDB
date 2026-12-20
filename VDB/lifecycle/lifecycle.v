@@ -5,6 +5,7 @@ import maintenance
 import planner
 import recovery
 import sync
+import transactions
 import vql
 
 // An owned database session bound to one directory.
@@ -17,8 +18,9 @@ pub mut:
 	db          planner.Database
 	wal_records int
 	opened      bool
-	exec_lock   &sync.Mutex              = unsafe { nil }
-	registry    &concurrency.DirRegistry = unsafe { nil }
+	exec_lock   &sync.Mutex               = unsafe { nil }
+	registry    &concurrency.DirRegistry  = unsafe { nil }
+	tx          &transactions.Transaction = unsafe { nil }
 }
 
 fn require_open(s Session) ! {
@@ -66,6 +68,9 @@ pub fn execute(mut s Session, program vql.Program) ![]planner.QueryResult {
 	defer {
 		s.exec_lock.unlock()
 	}
+	if s.tx != unsafe { nil } && s.tx.is_active() {
+		return transactions.execute(mut s.tx, program)!
+	}
 	res := recovery.execute(mut s.db, s.dir, program, s.wal_records)!
 	s.wal_records = res.wal_records
 	return res.outcomes
@@ -78,6 +83,7 @@ pub fn execute_text(mut s Session, input string) ![]planner.QueryResult {
 }
 
 // Writes a snapshot reflecting every WAL record applied so far.
+// An active explicit transaction is not included in the snapshot.
 pub fn checkpoint(mut s Session) ! {
 	require_open(s)!
 	s.exec_lock.lock()
@@ -99,6 +105,7 @@ pub fn close(mut s Session) ! {
 		s.exec_lock.unlock()
 	}
 	recovery.checkpoint(s.db, s.dir, s.wal_records)!
+	s.tx = unsafe { nil }
 	s.opened = false
 	s.registry.release(s.dir)
 }
@@ -131,4 +138,60 @@ pub fn compact_if_needed(mut s Session, policy maintenance.CheckpointPolicy) !bo
 	}
 	compact(mut s)!
 	return true
+}
+
+// Reports whether an explicit transaction is currently active.
+pub fn (s Session) has_transaction() bool {
+	return s.tx != unsafe { nil } && s.tx.is_active()
+}
+
+// Begins an explicit snapshot-isolated transaction on this session.
+// Subsequent executions run against the transaction working database only.
+pub fn begin_transaction(mut s Session) ! {
+	require_open(s)!
+	s.exec_lock.lock()
+	defer {
+		s.exec_lock.unlock()
+	}
+	if s.has_transaction() {
+		return error('transaction already active')
+	}
+	s.tx = transactions.begin(s.db)
+}
+
+// Commits the active explicit transaction.
+// Write-set table versions are validated against the committed database.
+// On success the working write set is checkpointed before it is applied.
+// On conflict the transaction is aborted and discarded.
+pub fn commit_transaction(mut s Session) ! {
+	require_open(s)!
+	s.exec_lock.lock()
+	defer {
+		s.exec_lock.unlock()
+	}
+	if !s.has_transaction() {
+		return error('no active transaction')
+	}
+	mut txn := s.tx
+	transactions.validate_commit(txn, s.db) or {
+		s.tx = unsafe { nil }
+		return error(err.msg())
+	}
+	recovery.checkpoint(txn.working, s.dir, s.wal_records)!
+	transactions.commit(mut txn, mut s.db)!
+	s.tx = unsafe { nil }
+}
+
+// Rolls back and discards the active explicit transaction.
+pub fn rollback_transaction(mut s Session) ! {
+	require_open(s)!
+	s.exec_lock.lock()
+	defer {
+		s.exec_lock.unlock()
+	}
+	if !s.has_transaction() {
+		return error('no active transaction')
+	}
+	transactions.rollback(mut s.tx)
+	s.tx = unsafe { nil }
 }
