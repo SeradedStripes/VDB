@@ -50,3 +50,18 @@ Platforms that require both containers to serve traffic simultaneously need read
 During the handoff there is a short window where no container is listening.
 Connections attempted in that window are refused by the kernel.
 Keep the handoff window short, and use the proxy's retry configuration to absorb it.
+
+## Two containers writing at once
+
+Set `VDB_MULTI_WRITER=true` on both containers to let them serve the same data volume simultaneously.
+Each container keeps its own listener and serves traffic while writing to the shared WAL.
+Writes from each container become visible to the other before its next statement.
+The proxy can then drain traffic from the old container to the new one gradually, as Cairn does, without stopping either.
+Constraints such as unique keys are enforced across both writers because each statement runs against fully caught-up state.
+
+Requirements and limits:
+
+- Every container sharing the volume must use multi-writer mode.
+- Checkpoints, compaction, backups, restores, and explicit transactions are rejected in this mode.
+- The WAL grows until all containers stop, after which a single-writer start compacts it.
+- Long queries hold the shared write lock, so keep statements short in this mode.

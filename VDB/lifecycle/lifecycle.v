@@ -4,29 +4,31 @@ import backup
 import concurrency
 import maintenance
 import os
-import os.filelock
 import planner
 import recovery
 import sync
-import time
 import transactions
 import vql
 
 // An owned database session bound to one directory.
-// Sessions must be obtained from open or open_with_registry.
+// Sessions must be obtained from open, open_with_registry, or open_shared.
 // Execution, checkpoint, and close are serialized by the session lock.
-// A filesystem lock on the directory prevents a second process from opening it.
+// A filesystem lock on the directory prevents incompatible access from other processes.
+// Single-writer sessions hold an exclusive lock.
+// Shared sessions hold a shared lock and serialize writes through the WAL lock.
 pub struct Session {
 pub:
 	dir string
 pub mut:
-	db          planner.Database
-	wal_records int
-	opened      bool
-	exec_lock   &sync.Mutex               = unsafe { nil }
-	registry    &concurrency.DirRegistry  = unsafe { nil }
-	tx          &transactions.Transaction = unsafe { nil }
-	dir_lock    filelock.FileLock
+	db            planner.Database
+	wal_records   int
+	opened        bool
+	shared        bool
+	shared_cursor recovery.SharedCursor
+	exec_lock     &sync.Mutex               = unsafe { nil }
+	registry      &concurrency.DirRegistry  = unsafe { nil }
+	tx            &transactions.Transaction = unsafe { nil }
+	dir_lock      &concurrency.FileGuard    = unsafe { nil }
 }
 
 // The sidecar lock file name inside a database directory.
@@ -66,19 +68,12 @@ pub fn open_with_lock_timeout(dir string, mut registry &concurrency.DirRegistry,
 		registry.release(dir)
 		return error('cannot create database directory ${dir}: ${err.msg()}')
 	}
-	mut dir_lock := filelock.new(os.join_path(dir, lock_filename))
-	mut locked := false
-	if lock_timeout_ms > 0 {
-		locked = dir_lock.wait_acquire(time.millisecond * lock_timeout_ms)
-	} else {
-		locked = dir_lock.try_acquire()
-	}
-	if !locked {
+	mut dir_lock := concurrency.acquire_file_lock(os.join_path(dir, lock_filename), true, lock_timeout_ms) or {
 		registry.release(dir)
 		return error('database ${dir} is already open')
 	}
 	result := recovery.open(dir) or {
-		dir_lock.release()
+		concurrency.release_file_lock(mut dir_lock)
 		registry.release(dir)
 		return error(err.msg())
 	}
@@ -90,6 +85,38 @@ pub fn open_with_lock_timeout(dir string, mut registry &concurrency.DirRegistry,
 		exec_lock:   concurrency.new_mutex()
 		registry:    registry
 		dir_lock:    dir_lock
+	}
+}
+
+// Opens a database directory for multi-writer mode.
+// The session holds a shared directory lock, so several processes can open it together.
+// A single-writer session holding the exclusive lock blocks this.
+// Writes are serialized through the shared WAL lock, and no checkpoint or compaction runs.
+pub fn open_shared(dir string) !Session {
+	if dir.len == 0 {
+		return error('database directory must not be empty')
+	}
+	os.mkdir_all(dir, mode: 0o700) or {
+		return error('cannot create database directory ${dir}: ${err.msg()}')
+	}
+	mut dir_lock := concurrency.acquire_file_lock(os.join_path(dir, lock_filename), false, 0) or {
+		return error('database ${dir} is open in single-writer mode')
+	}
+	result := recovery.open_shared(dir) or {
+		concurrency.release_file_lock(mut dir_lock)
+		return error(err.msg())
+	}
+	return Session{
+		dir:           dir
+		db:            result.db
+		opened:        true
+		shared:        true
+		shared_cursor: recovery.SharedCursor{
+			pos: result.cursor
+		}
+		exec_lock:     concurrency.new_mutex()
+		registry:      concurrency.new_registry()
+		dir_lock:      dir_lock
 	}
 }
 
@@ -133,6 +160,13 @@ pub fn execute(mut s Session, program vql.Program) ![]planner.QueryResult {
 	defer {
 		s.exec_lock.unlock()
 	}
+	if s.shared {
+		if s.tx != unsafe { nil } && s.tx.is_active() {
+			return error('explicit transactions are not supported in multi-writer mode')
+		}
+		shared_res := recovery.execute_shared(mut s.db, s.dir, program, mut s.shared_cursor)!
+		return shared_res.outcomes
+	}
 	if s.tx != unsafe { nil } && s.tx.is_active() {
 		return transactions.execute(mut s.tx, program)!
 	}
@@ -155,6 +189,9 @@ pub fn checkpoint(mut s Session) ! {
 	defer {
 		s.exec_lock.unlock()
 	}
+	if s.shared {
+		return error('checkpoint is not allowed in multi-writer mode')
+	}
 	recovery.checkpoint(s.db, s.dir, s.wal_records)!
 }
 
@@ -169,10 +206,16 @@ pub fn close(mut s Session) ! {
 	defer {
 		s.exec_lock.unlock()
 	}
+	if s.shared {
+		s.tx = unsafe { nil }
+		s.opened = false
+		concurrency.release_file_lock(mut s.dir_lock)
+		return
+	}
 	recovery.checkpoint(s.db, s.dir, s.wal_records)!
 	s.tx = unsafe { nil }
 	s.opened = false
-	_ = s.dir_lock.release()
+	concurrency.release_file_lock(mut s.dir_lock)
 	s.registry.release(s.dir)
 }
 
@@ -185,12 +228,15 @@ pub fn compact(mut s Session) ! {
 	defer {
 		s.exec_lock.unlock()
 	}
+	if s.shared {
+		return error('compaction is not allowed in multi-writer mode')
+	}
 	s.wal_records = recovery.compact(s.db, s.dir, s.wal_records)!
 }
 
 // Reports whether the session meets the given compaction policy.
 pub fn should_compact(s Session, policy maintenance.CheckpointPolicy) bool {
-	if !s.opened {
+	if !s.opened || s.shared {
 		return false
 	}
 	return maintenance.should_compact(s.wal_records, maintenance.wal_size(s.dir), policy)
@@ -270,6 +316,9 @@ pub fn create_backup(mut s Session, backup_path string) !backup.BackupInfo {
 	defer {
 		s.exec_lock.unlock()
 	}
+	if s.shared {
+		return error('backup is not allowed in multi-writer mode')
+	}
 	return backup.create(s.db, s.dir, s.wal_records, backup_path)
 }
 
@@ -281,6 +330,9 @@ pub fn restore(mut s Session, backup_path string) !backup.RestoreInfo {
 	s.exec_lock.lock()
 	defer {
 		s.exec_lock.unlock()
+	}
+	if s.shared {
+		return error('restore is not allowed in multi-writer mode')
 	}
 	if s.has_transaction() {
 		return error('cannot restore during an active transaction')

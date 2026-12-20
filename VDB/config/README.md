@@ -14,6 +14,7 @@ Exactly one of `VDB_PASSWORD` or `VDB_PASSWORD_HASH` is required.
 | `VDB_MAX_WAL_RECORDS` | `0` | WAL record count that triggers compaction when set |
 | `VDB_MAX_WAL_BYTES` | `0` | WAL byte size that triggers compaction when set |
 | `VDB_LOCK_TIMEOUT_MS` | `0` | Milliseconds to wait for the data directory lock held by another process |
+| `VDB_MULTI_WRITER` | `false` | `true` makes every instance open the directory in shared multi-writer mode |
 | `VDB_CONFIG` | unset | Path to a config file whose entries override the environment |
 
 ## Config file
@@ -39,6 +40,18 @@ The new process waits for the lock while the old process drains.
 Send `SIGTERM` to the old process: it stops accepting, drains in-flight connections (up to 10 seconds), checkpoints, and releases the lock.
 The waiting process then acquires the lock and starts serving.
 Connections already accepted by the old process finish normally; new connections during the gap queue in the kernel backlog only while a listener is open, so keep the handoff gap short.
+
+## Multi-writer mode
+
+`VDB_MULTI_WRITER=true` lets several processes serve the same database directory at once.
+Every process holds a shared directory lock, and writes are serialized through an exclusive lock on the shared WAL.
+Before executing a statement, each process applies the records other writers appended since it last ran.
+Constraint checks therefore see every committed change, and a conflicting write fails without touching the WAL.
+Every instance sharing a directory must run in multi-writer mode.
+Single-writer and multi-writer processes cannot share a directory.
+Checkpointing, compaction, backup, restore, and explicit transactions are rejected in multi-writer mode.
+The WAL grows until all instances stop and a single-writer process compacts it.
+This mode exists for progressive drains where both containers serve traffic during a deploy.
 
 ## Hot reload
 

@@ -9,6 +9,7 @@ import recovery
 import storage
 import time
 import transactions
+import wal
 import vql
 
 fn fresh_dir(name string) string {
@@ -511,4 +512,90 @@ fn test_lock_wait_succeeds_after_release() {
 	close(mut s1) or { panic(err.msg()) }
 	got := <-waited
 	assert got == true
+}
+
+fn test_shared_sessions_see_each_other() {
+	dir := fresh_dir('vdb_lifecycle_shared_visibility')
+	mut a := open_shared(dir) or { panic(err.msg()) }
+	mut b := open_shared(dir) or { panic(err.msg()) }
+	_ = exec_text(mut a, prog([
+		'TABLE.CREATE users/',
+		'\tid /i64//',
+		'\tname /str//',
+		'TABLE/',
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'\tname /str/ = "Ada"/',
+		'DATA/',
+	]))
+	out_b := exec_text(mut b, 'DATA.QUERY name FROM users/')
+	assert out_b[0].rows.len == 1
+	assert out_b[0].rows[0][0].string_value == 'Ada'
+	_ = exec_text(mut b, 'DATA.UPDATE users SET name /str/ = "Bo" WHERE id /i64/ == 1/')
+	out_a := exec_text(mut a, 'DATA.QUERY name FROM users/')
+	assert out_a[0].rows[0][0].string_value == 'Bo'
+	close(mut a) or { panic(err.msg()) }
+	close(mut b) or { panic(err.msg()) }
+}
+
+fn test_shared_writer_unique_conflict_leaves_wal_clean() {
+	dir := fresh_dir('vdb_lifecycle_shared_conflict')
+	mut a := open_shared(dir) or { panic(err.msg()) }
+	mut b := open_shared(dir) or { panic(err.msg()) }
+	_ = exec_text(mut a, prog([
+		'TABLE.CREATE users/',
+		'\tid /i64/ PRIMARY KEY NOT NULL/',
+		'TABLE/',
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'DATA/',
+	]))
+	before := wal.read_records(dir) or { panic(err.msg()) }
+	execute_text(mut b, prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'DATA/',
+	])) or {
+		assert err.msg().contains('unique constraint')
+	}
+	after := wal.read_records(dir) or { panic(err.msg()) }
+	assert after.payloads.len == before.payloads.len
+	out := exec_text(mut b, 'DATA.QUERY ALL FROM users/')
+	assert out[0].rows.len == 1
+	close(mut a) or { panic(err.msg()) }
+	close(mut b) or { panic(err.msg()) }
+}
+
+fn test_shared_mode_rejects_exclusive_and_restricted_ops() {
+	dir := fresh_dir('vdb_lifecycle_shared_reject')
+	mut shared := open_shared(dir) or { panic(err.msg()) }
+	open(dir) or {
+		assert err.msg().contains('already open') || err.msg().contains('single-writer')
+	}
+	checkpoint(mut shared) or {
+		assert err.msg().contains('multi-writer')
+	}
+	compact(mut shared) or {
+		assert err.msg().contains('multi-writer')
+	}
+	create_backup(mut shared, '/tmp/vdb_unused_backup.vdbbak') or {
+		assert err.msg().contains('multi-writer')
+	}
+	restore(mut shared, '/tmp/vdb_unused_backup.vdbbak') or {
+		assert err.msg().contains('multi-writer')
+	}
+	assert should_compact(shared, maintenance.CheckpointPolicy{ max_wal_records: 1 }) == false
+	close(mut shared) or { panic(err.msg()) }
+}
+
+fn test_shared_data_survives_reopen() {
+	dir := fresh_dir('vdb_lifecycle_shared_reopen')
+	mut a := open_shared(dir) or { panic(err.msg()) }
+	_ = exec_text(mut a, create_and_insert())
+	close(mut a) or { panic(err.msg()) }
+	mut s := open(dir) or { panic(err.msg()) }
+	out := exec_text(mut s, 'DATA.QUERY name FROM users/')
+	assert out[0].rows.len == 1
+	assert out[0].rows[0][0].string_value == 'Ada'
+	close(mut s) or { panic(err.msg()) }
 }

@@ -61,6 +61,15 @@ fn run_healthcheck() int {
 	return 0
 }
 
+// Opens a session in multi-writer mode when configured, otherwise single-writer.
+fn open_session(cfg config.Config) !lifecycle.Session {
+	if cfg.multi_writer {
+		return lifecycle.open_shared(cfg.data_dir)
+	}
+	mut registry := concurrency.new_registry()
+	return lifecycle.open_with_lock_timeout(cfg.data_dir, mut registry, cfg.lock_timeout_ms)
+}
+
 fn run_server(mut server networking.Server, done chan bool) {
 	server.serve_forever() or {
 		eprintln('server error: ${err.msg()}')
@@ -87,8 +96,7 @@ fn main() {
 		max_wal_records: cfg.max_wal_records
 		max_wal_bytes:   cfg.max_wal_bytes
 	}
-	mut registry := concurrency.new_registry()
-	session := lifecycle.open_with_lock_timeout(cfg.data_dir, mut registry, cfg.lock_timeout_ms) or {
+	session := open_session(cfg) or {
 		boot_log.error('startup error', logging.str_field('error', err.msg()))
 		exit(1)
 	}

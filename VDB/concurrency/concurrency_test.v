@@ -1,5 +1,6 @@
 module concurrency
 
+import os
 import sync
 
 fn test_registry_acquire_release() {
@@ -61,4 +62,50 @@ fn test_mutex_serializes_counter() {
 		_ = <-done
 	}
 	assert counter.n == 2000
+}
+
+fn test_file_guard_exclusive_conflicts() {
+	dir := os.join_path(os.temp_dir(), 'vdb_fileguard_excl')
+	os.rmdir_all(dir) or {}
+	os.mkdir_all(dir, mode: 0o700) or { panic(err.msg()) }
+	path := os.join_path(dir, 'x.lock')
+	mut first := acquire_file_lock(path, true, 0) or { panic(err.msg()) }
+	acquire_file_lock(path, true, 0) or {
+		assert err.msg().contains('held')
+		release_file_lock(mut first)
+		mut again := acquire_file_lock(path, true, 0) or { panic(err.msg()) }
+		release_file_lock(mut again)
+		return
+	}
+	assert false
+}
+
+fn test_file_guard_shared_coexists_and_blocks_exclusive() {
+	dir := os.join_path(os.temp_dir(), 'vdb_fileguard_shared')
+	os.rmdir_all(dir) or {}
+	os.mkdir_all(dir, mode: 0o700) or { panic(err.msg()) }
+	path := os.join_path(dir, 'x.lock')
+	mut a := acquire_file_lock(path, false, 0) or { panic(err.msg()) }
+	mut b := acquire_file_lock(path, false, 0) or { panic(err.msg()) }
+	acquire_file_lock(path, true, 0) or {
+		assert err.msg().contains('held')
+		release_file_lock(mut a)
+		release_file_lock(mut b)
+		return
+	}
+	assert false
+}
+
+fn test_file_guard_wait_timeout() {
+	dir := os.join_path(os.temp_dir(), 'vdb_fileguard_wait')
+	os.rmdir_all(dir) or {}
+	os.mkdir_all(dir, mode: 0o700) or { panic(err.msg()) }
+	path := os.join_path(dir, 'x.lock')
+	mut held := acquire_file_lock(path, true, 0) or { panic(err.msg()) }
+	acquire_file_lock(path, true, 150) or {
+		assert err.msg().contains('timed out')
+		release_file_lock(mut held)
+		return
+	}
+	assert false
 }

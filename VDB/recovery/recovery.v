@@ -1,5 +1,6 @@
 module recovery
 
+import os
 import planner
 import storage
 import validation
@@ -69,6 +70,104 @@ pub fn open(dir string) !OpenResult {
 	}
 }
 
+// A recovered shared-log database plus the WAL byte cursor it reflects.
+pub struct SharedOpenResult {
+pub:
+	db     planner.Database
+	cursor int
+}
+
+// A mutable WAL byte cursor shared with a caller.
+// It advances even when the executed program fails, so applied records are never replayed twice.
+pub struct SharedCursor {
+pub mut:
+	pos int
+}
+
+// The outcome of a shared-log execution.
+pub struct SharedExecResult {
+pub:
+	outcomes []planner.QueryResult
+}
+
+// Recovers a database for multi-writer mode.
+// The whole valid WAL is replayed under the shared WAL lock.
+// The returned cursor is the WAL byte length already applied.
+pub fn open_shared(dir string) !SharedOpenResult {
+	mut guard := wal.lock(dir)!
+	defer {
+		wal.unlock(mut guard)
+	}
+	info := storage.load_with_info(dir)!
+	records := wal.read_records(dir)!
+	mut wal_records := records.payloads.len
+	if info.wal_records_applied > records.payloads.len {
+		if records.payloads.len == 0 {
+			wal_records = 0
+		} else {
+			return error('corrupt wal: snapshot reflects ${info.wal_records_applied} records but wal holds ${records.payloads.len}')
+		}
+	}
+	mut db := info.db
+	if wal_records > 0 {
+		for payload in records.payloads[info.wal_records_applied..] {
+			replayed := vql.parse(payload)!
+			planner.execute(mut db, replayed)!
+		}
+	}
+	if records.valid_bytes < records.total_bytes {
+		wal.truncate(dir, records.valid_bytes)!
+	}
+	return SharedOpenResult{
+		db:     db
+		cursor: records.valid_bytes
+	}
+}
+
+// Executes a program against a shared-log database directory.
+// The whole operation runs under the shared WAL lock, so statements from all writers are serialized.
+// Records appended by other writers since the cursor are applied first.
+// A torn WAL tail is truncated before new records are appended.
+// Each mutating statement is trial-executed before it is logged.
+pub fn execute_shared(mut db planner.Database, dir string, program vql.Program, mut cursor SharedCursor) !SharedExecResult {
+	mut guard := wal.lock(dir)!
+	defer {
+		wal.unlock(mut guard)
+	}
+	tail := wal.read_tail(dir, cursor.pos)!
+	for payload in tail.payloads {
+		foreign := vql.parse(payload)!
+		planner.execute(mut db, foreign)!
+	}
+	if tail.valid_end < tail.total {
+		wal.truncate(dir, tail.valid_end)!
+	}
+	cursor.pos = tail.valid_end
+	validation.validate_with_indexes(program, catalog_of(db), planner.index_specs(db))!
+	mut trial := planner.clone_database(db)
+	for stmt in program.statements {
+		single := vql.Program{
+			statements: [stmt]
+		}
+		planner.execute(mut trial, single)!
+	}
+	mut outcomes := []planner.QueryResult{}
+	for stmt in program.statements {
+		single := vql.Program{
+			statements: [stmt]
+		}
+		if is_mutating(stmt) {
+			wal.append(dir, vql.statement_to_vql(stmt))!
+		}
+		outcomes << planner.execute(mut db, single)!
+	}
+	wal_path := os.join_path(dir, wal.wal_filename)
+	cursor.pos = int(os.file_size(wal_path))
+	return SharedExecResult{
+		outcomes: outcomes
+	}
+}
+
 // Executes a program durably against a database directory.
 // The program is validated before anything is logged or applied.
 // Each mutating statement is trial-executed on a cloned database before logging.
@@ -81,15 +180,18 @@ pub fn execute(mut db planner.Database, dir string, program vql.Program, wal_rec
 	validation.validate_with_indexes(program, catalog_of(db), planner.index_specs(db))!
 	mut outcomes := []planner.QueryResult{}
 	mut count := wal_records
+	mut trial := planner.clone_database(db)
+	for stmt in program.statements {
+		single := vql.Program{
+			statements: [stmt]
+		}
+		planner.execute(mut trial, single)!
+	}
 	for stmt in program.statements {
 		single := vql.Program{
 			statements: [stmt]
 		}
 		if is_mutating(stmt) {
-			mut trial := planner.clone_database(db)
-			planner.execute(mut trial, single) or {
-				return error(err.msg())
-			}
 			wal.append(dir, vql.statement_to_vql(stmt))!
 			count++
 		}

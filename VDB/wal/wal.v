@@ -1,10 +1,14 @@
 module wal
 
+import concurrency
 import os
 import vdb
 
 // The file name of the write-ahead log inside a database directory.
 pub const wal_filename = vdb.wal_filename
+
+// The file name of the lock serializing multi-writer WAL access.
+pub const wal_lock_filename = 'data.wal.lock'
 
 const record_header_len = 12
 
@@ -73,39 +77,77 @@ pub fn append(dir string, payload string) ! {
 // Reading stops at the first incomplete or checksum-mismatching record.
 // A missing WAL file yields zero records.
 pub fn read_records(dir string) !ReadResult {
+	tail := read_tail(dir, 0)!
+	return ReadResult{
+		payloads:    tail.payloads
+		valid_bytes: tail.valid_end
+		total_bytes: tail.total
+	}
+}
+
+// The records read from a WAL offset to the end of the valid prefix.
+pub struct TailResult {
+pub:
+	payloads  []string
+	valid_end int
+	total     int
+}
+
+// Reads WAL records starting at a byte offset.
+// Reading stops at the first incomplete or checksum-mismatching record.
+// An offset beyond the file length is an error.
+pub fn read_tail(dir string, offset int) !TailResult {
 	path := os.join_path(dir, wal_filename)
 	if !os.exists(path) {
-		return ReadResult{
-			payloads:    []string{}
-			valid_bytes: 0
-			total_bytes: 0
+		if offset > 0 {
+			return error('wal cursor ${offset} is beyond the end of the wal')
+		}
+		return TailResult{
+			payloads:  []string{}
+			valid_end: 0
+			total:     0
 		}
 	}
 	data := os.read_bytes(path)!
+	if offset > data.len {
+		return error('wal cursor ${offset} is beyond the end of the wal')
+	}
 	mut payloads := []string{}
-	mut offset := 0
-	for offset < data.len {
-		if data.len - offset < record_header_len {
+	mut pos := offset
+	for pos < data.len {
+		if data.len - pos < record_header_len {
 			break
 		}
-		payload_len := read_u32_le(data, offset)
-		if u64(payload_len) > u64(data.len - offset - record_header_len) {
+		payload_len := read_u32_le(data, pos)
+		if u64(payload_len) > u64(data.len - pos - record_header_len) {
 			break
 		}
-		stored_checksum := read_u64_le(data, offset + 4)
-		start := offset + record_header_len
+		stored_checksum := read_u64_le(data, pos + 4)
+		start := pos + record_header_len
 		payload_bytes := data[start..start + int(payload_len)]
 		if fnv1a64(payload_bytes) != stored_checksum {
 			break
 		}
 		payloads << payload_bytes.bytestr()
-		offset = start + int(payload_len)
+		pos = start + int(payload_len)
 	}
-	return ReadResult{
-		payloads:    payloads
-		valid_bytes: offset
-		total_bytes: data.len
+	return TailResult{
+		payloads:  payloads
+		valid_end: pos
+		total:     data.len
 	}
+}
+
+// Acquires the exclusive multi-writer lock over the shared WAL.
+// The lock waits up to one minute.
+pub fn lock(dir string) !&concurrency.FileGuard {
+	os.mkdir_all(dir, mode: 0o700)!
+	return concurrency.acquire_file_lock(os.join_path(dir, wal_lock_filename), true, 60000)
+}
+
+// Releases a lock obtained from lock.
+pub fn unlock(mut guard &concurrency.FileGuard) {
+	concurrency.release_file_lock(mut guard)
 }
 
 // Truncates the WAL in a directory to the given valid byte length.
