@@ -722,3 +722,72 @@ fn test_sum_integer_overflow_rejected() {
 	]))
 	assert exec_err(mut db, 'DATA.QUERY SUM n FROM big/').contains('overflow')
 }
+
+fn seed_many(mut db Database, count int) {
+	mut lines := [
+		'TABLE.CREATE big/',
+		'\tid /i64//',
+		'\tflag /bool//',
+		'\tgrp /i64//',
+		'TABLE/',
+	]
+	for i := 1; i <= count; i++ {
+		flag_word := if i <= 90 { 'true' } else { 'false' }
+		lines << [
+			'DATA.INSERT INTO big/',
+			'\tid /i64/ = ${i}/',
+			'\tflag /bool/ = ${flag_word}/',
+			'\tgrp /i64/ = ${i % 10}/',
+			'DATA/',
+		]
+	}
+	_ = exec(mut db, prog(lines))
+}
+
+fn test_statistics_skip_low_selectivity_index() {
+	mut db := new_database()
+	seed_many(mut db, 100)
+	_ = exec(mut db, 'INDEX.CREATE big_flag ON big (flag)/')
+	out := exec(mut db, 'DATA.QUERY ALL FROM big WHERE flag /bool/ == true/')
+	assert out[0].index_skipped == true
+	assert out[0].used_index == false
+	assert out[0].rows.len == 90
+}
+
+fn test_statistics_use_high_selectivity_index() {
+	mut db := new_database()
+	seed_many(mut db, 100)
+	_ = exec(mut db, 'INDEX.CREATE big_id ON big (id)/')
+	out := exec(mut db, 'DATA.QUERY ALL FROM big WHERE id /i64/ == 42/')
+	assert out[0].index_skipped == false
+	assert out[0].used_index == true
+	assert out[0].rows.len == 1
+	assert out[0].rows[0][0].int_value == 42
+}
+
+fn test_statistics_range_decision() {
+	mut db := new_database()
+	seed_many(mut db, 100)
+	_ = exec(mut db, 'INDEX.CREATE big_grp_btree ON big (grp) BTREE/')
+	narrow := exec(mut db, 'DATA.QUERY ALL FROM big WHERE grp /i64/ >= 4 AND grp /i64/ <= 5/')
+	assert narrow[0].used_index == true
+	assert narrow[0].rows.len == 20
+	wide := exec(mut db, 'DATA.QUERY ALL FROM big WHERE grp /i64/ >= 0/')
+	assert wide[0].index_skipped == true
+	assert wide[0].used_index == false
+	assert wide[0].rows.len == 100
+}
+
+fn test_statistics_cache_follows_version_changes() {
+	mut db := new_database()
+	seed_many(mut db, 100)
+	_ = exec(mut db, 'INDEX.CREATE big_grp ON big (grp)/')
+	first := exec(mut db, 'DATA.QUERY ALL FROM big WHERE grp /i64/ == 3/')
+	assert first[0].used_index == true
+	assert first[0].index_skipped == false
+	_ = exec(mut db, 'DATA.UPDATE big SET grp /i64/ = 7 WHERE id /i64/ >= 1/')
+	second := exec(mut db, 'DATA.QUERY ALL FROM big WHERE grp /i64/ == 7/')
+	assert second[0].index_skipped == true
+	assert second[0].used_index == false
+	assert second[0].rows.len == 100
+}

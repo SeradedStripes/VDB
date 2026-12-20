@@ -2,6 +2,7 @@ module planner
 
 import indexing
 import os
+import statistics
 import types
 import validation
 import vql
@@ -21,22 +22,88 @@ pub mut:
 // An in-memory database holding named tables.
 pub struct Database {
 pub mut:
-	dir    string
-	tables map[string]Table
+	dir         string
+	tables      map[string]Table
+	stats_cache &StatsCache = unsafe { nil }
 }
 
 // The resolved result of one DATA.QUERY statement.
 pub struct QueryResult {
 pub:
-	columns    []string
-	rows       [][]types.Value
-	used_index bool
+	columns       []string
+	rows          [][]types.Value
+	used_index    bool
+	index_skipped bool
+}
+
+struct CachedTableStats {
+	version u64
+	stats   statistics.TableStats
+}
+
+// A version-keyed cache of derived table statistics.
+// Entries are recomputed whenever a table version changes.
+@[heap]
+pub struct StatsCache {
+pub mut:
+	entries map[string]CachedTableStats
+}
+
+// Creates an empty statistics cache.
+pub fn new_stats_cache() &StatsCache {
+	return &StatsCache{
+		entries: map[string]CachedTableStats{}
+	}
+}
+
+// Returns cached statistics for the table, computing them on a version change.
+fn (mut c StatsCache) get_or_compute(table Table) !statistics.TableStats {
+	if table.name in c.entries {
+		entry := c.entries[table.name] or { CachedTableStats{} }
+		if entry.version == table.version {
+			return entry.stats
+		}
+	}
+	mut rows := [][]types.Value{}
+	located := located_rows(table)!
+	for located_row in located {
+		rows << located_row.values
+	}
+	mut specs := []statistics.IndexSpec{}
+	for idx in table.indexes.values() {
+		specs << statistics.IndexSpec{
+			name:   idx.name
+			column: idx.column
+		}
+	}
+	for idx in table.sorted_indexes.values() {
+		specs << statistics.IndexSpec{
+			name:   idx.name
+			column: idx.column
+		}
+	}
+	computed := statistics.compute(table.name, table.columns, rows, specs)
+	c.entries[table.name] = CachedTableStats{
+		version: table.version
+		stats:   computed
+	}
+	return computed
+}
+
+const small_table_rows = 32
+
+fn should_use_index(stats statistics.TableStats, estimated_matches f64) bool {
+	if stats.row_count <= small_table_rows {
+		return true
+	}
+	return statistics.prefer_index(stats, estimated_matches)
 }
 
 // Creates an empty in-memory database.
 pub fn new_database() Database {
 	return Database{
-		tables: map[string]Table{}
+		tables:      map[string]Table{}
+		stats_cache: new_stats_cache()
 	}
 }
 
@@ -85,8 +152,9 @@ pub fn clone_database(db Database) Database {
 		}
 	}
 	return Database{
-		dir:    db.dir
-		tables: tables
+		dir:         db.dir
+		tables:      tables
+		stats_cache: new_stats_cache()
 	}
 }
 
@@ -201,6 +269,15 @@ fn indexable_equality(table Table, cond vql.Condition) ?vql.Comparison {
 		}
 	}
 	return none
+}
+
+fn (plan RangeLookup) index_name_to_column(table Table) string {
+	for _, idx in table.sorted_indexes {
+		if idx.name == plan.index_name {
+			return idx.column
+		}
+	}
+	return ''
 }
 
 struct RangeLookup {
@@ -731,26 +808,46 @@ fn execute_query(stmt vql.Query, db Database, mut outcomes []QueryResult) ! {
 	}
 	mut candidate_ids := []i64{}
 	mut used_index := false
+	mut index_skipped := false
 	if cond := stmt.cond {
 		mut hash_done := false
 		if eq_cmp := indexable_equality(table, cond) {
 			if find_sorted_index_name_for_column(table, eq_cmp.column).len == 0 {
-				idx_name := find_index_name_for_column(table, eq_cmp.column)
-				mut idx := table.indexes[idx_name] or { indexing.new_hash_index(idx_name, stmt.table, eq_cmp.column) }
-				candidate_ids = idx.lookup(literal_to_value(eq_cmp.value))
-				candidate_ids.sort()
-				used_index = true
+				mut use := true
+				if db.stats_cache != unsafe { nil } {
+					stats := db.stats_cache.get_or_compute(table)!
+					use = should_use_index(stats, statistics.estimate_equality_matches(stats, eq_cmp.column))
+				}
+				if use {
+					idx_name := find_index_name_for_column(table, eq_cmp.column)
+					mut idx := table.indexes[idx_name] or { indexing.new_hash_index(idx_name, stmt.table, eq_cmp.column) }
+					candidate_ids = idx.lookup(literal_to_value(eq_cmp.value))
+					candidate_ids.sort()
+					used_index = true
+				} else {
+					index_skipped = true
+				}
 				hash_done = true
 			}
 		}
 		if !hash_done {
 			if range_plan := indexable_range(table, cond) {
-				mut idx := table.sorted_indexes[range_plan.index_name] or {
-					indexing.new_btree_index(range_plan.index_name, stmt.table, '', 16)
+				mut use := true
+				if db.stats_cache != unsafe { nil } {
+					stats := db.stats_cache.get_or_compute(table)!
+					estimate := statistics.estimate_range_matches(stats, range_plan.index_name_to_column(table), range_plan.has_lo, range_plan.lo, range_plan.has_hi, range_plan.hi)
+					use = should_use_index(stats, estimate)
 				}
-				candidate_ids = idx.lookup_range(range_plan.has_lo, range_plan.lo, range_plan.lo_inclusive, range_plan.has_hi, range_plan.hi, range_plan.hi_inclusive)
-				candidate_ids.sort()
-				used_index = true
+				if use {
+					mut idx := table.sorted_indexes[range_plan.index_name] or {
+						indexing.new_btree_index(range_plan.index_name, stmt.table, '', 16)
+					}
+					candidate_ids = idx.lookup_range(range_plan.has_lo, range_plan.lo, range_plan.lo_inclusive, range_plan.has_hi, range_plan.hi, range_plan.hi_inclusive)
+					candidate_ids.sort()
+					used_index = true
+				} else {
+					index_skipped = true
+				}
 			}
 		}
 	}
@@ -814,9 +911,10 @@ fn execute_query(stmt vql.Query, db Database, mut outcomes []QueryResult) ! {
 		out_rows << project_row(row, resolved, table.columns)
 	}
 	outcomes << QueryResult{
-		columns:    resolved
-		rows:       out_rows
-		used_index: used_index
+		columns:       resolved
+		rows:          out_rows
+		used_index:    used_index
+		index_skipped: index_skipped
 	}
 }
 

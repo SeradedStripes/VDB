@@ -147,6 +147,9 @@ fn (mut s Server) record_outcomes(outcomes []planner.QueryResult) {
 		} else {
 			s.metrics.inc_counter('scans_total', 1)
 		}
+		if outcome.index_skipped {
+			s.metrics.inc_counter('index_skipped_total', 1)
+		}
 	}
 }
 

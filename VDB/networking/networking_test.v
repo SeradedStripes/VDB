@@ -497,3 +497,38 @@ fn test_socket_connection_transaction_conflict() {
 	assert server.metrics.counter('tx_conflicts_total') == 1
 	close(mut server) or { panic(err.msg()) }
 }
+
+fn seed_many_users() string {
+	mut lines := [
+		'TABLE.CREATE big/',
+		'\tid /i64//',
+		'\tflag /bool//',
+		'TABLE/',
+	]
+	for i := 1; i <= 100; i++ {
+		flag_word := if i <= 90 { 'true' } else { 'false' }
+		lines << [
+			'DATA.INSERT INTO big/',
+			'\tid /i64/ = ${i}/',
+			'\tflag /bool/ = ${flag_word}/',
+			'DATA/',
+		]
+	}
+	return lines.join('\n')
+}
+
+fn test_metrics_index_skipped_counter() {
+	dir := fresh_dir('vdb_networking_stats_metrics')
+	mut s := new_server('127.0.0.1:0', dir, 'test-password-16') or { panic(err.msg()) }
+	_ = s.handle_request(seed_many_users())
+	_ = s.handle_request('INDEX.CREATE big_flag ON big (flag)/')
+	resp := protocol.decode_response(s.handle_request('DATA.QUERY ALL FROM big WHERE flag /bool/ == true/')) or {
+		panic(err.msg())
+	}
+	assert resp.ok
+	assert resp.queries[0].rows.len == 90
+	assert s.metrics.counter('index_skipped_total') == 1
+	assert s.metrics.counter('scans_total') == 1
+	assert s.metrics.counter('index_lookups_total') == 0
+	close(mut s) or { panic(err.msg()) }
+}
