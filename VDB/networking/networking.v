@@ -21,18 +21,21 @@ import vql
 // Connections are handled in parallel goroutines.
 // Session execution itself is serialized by the lifecycle session lock.
 pub struct Server {
-pub:
-	addr string
 pub mut:
-	password      string
-	password_hash string
-	policy        maintenance.CheckpointPolicy
-	metrics       &metrics.Registry
-	stop_flag     &stdatomic.AtomicVal[int] = unsafe { nil }
-	listen_fd     &stdatomic.AtomicVal[int] = unsafe { nil }
-	session       lifecycle.Session
-	port          int
-	logger        logging.Logger
+	addr             string
+	restart_flag     &stdatomic.AtomicVal[int] = unsafe { nil }
+	pending_listener &net.TcpListener          = unsafe { nil }
+	pending_addr     string
+	pending_port     int
+	password         string
+	password_hash    string
+	policy           maintenance.CheckpointPolicy
+	metrics          &metrics.Registry
+	stop_flag        &stdatomic.AtomicVal[int] = unsafe { nil }
+	listen_fd        &stdatomic.AtomicVal[int] = unsafe { nil }
+	session          lifecycle.Session
+	port             int
+	logger           logging.Logger
 }
 
 // Creates a server bound to an address and a database directory.
@@ -69,8 +72,30 @@ pub fn new_server_full(addr string, dir string, password string, policy maintena
 		metrics:       metrics.new_registry()
 		stop_flag:     stdatomic.new_atomic(0)
 		listen_fd:     stdatomic.new_atomic(-1)
+		restart_flag:  stdatomic.new_atomic(0)
 		logger:        logger
 	}
+}
+
+// Rebinds the listener to a new address while serve_forever keeps running.
+// The new listener is bound before the old one is released, so a failed bind leaves the old listener serving.
+// Existing connections are never dropped because only the listener is swapped.
+// The server must already be listening.
+pub fn (mut s Server) restart_listener(new_addr string) ! {
+	if s.port == 0 {
+		return error('server is not listening')
+	}
+	if new_addr == s.addr {
+		return
+	}
+	mut new_listener := net.listen_tcp(.ip, new_addr)!
+	new_port := new_listener.addr()!.port()!
+	s.pending_listener = new_listener
+	s.pending_addr = new_addr
+	s.pending_port = int(new_port)
+	s.restart_flag.store(1)
+	mut wake := net.dial_tcp('127.0.0.1:${s.port}') or { return }
+	wake.close() or {}
 }
 
 // Stops accepting new connections and unblocks serve_forever.
@@ -390,14 +415,26 @@ pub fn (mut s Server) serve_forever() ! {
 	s.listen_fd.store(listener.sock.handle)
 	s.logger.info('listening', logging.str_field('addr', s.addr), logging.int_field('port', s.port))
 	for {
+		if s.restart_flag.load() == 1 {
+			pending := s.pending_listener
+			if pending != unsafe { nil } {
+				old := listener
+				listener = pending
+				s.pending_listener = unsafe { nil }
+				s.addr = s.pending_addr
+				s.port = s.pending_port
+				s.listen_fd.store(listener.sock.handle)
+				s.logger.info('listener restarted', logging.str_field('addr', s.addr), logging.int_field('port', s.port))
+				old.close() or {}
+			}
+			s.restart_flag.store(0)
+			continue
+		}
 		if s.stop_flag.load() == 1 {
 			break
 		}
 		mut conn := listener.accept() or {
-			if s.stop_flag.load() == 1 {
-				break
-			}
-			break
+			continue
 		}
 		go connection_worker_detached(&s, conn)
 	}

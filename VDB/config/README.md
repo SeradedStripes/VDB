@@ -13,6 +13,30 @@ Exactly one of `VDB_PASSWORD` or `VDB_PASSWORD_HASH` is required.
 | `VDB_LISTEN_ADDR` | `127.0.0.1:7680` | TCP listen address |
 | `VDB_MAX_WAL_RECORDS` | `0` | WAL record count that triggers compaction when set |
 | `VDB_MAX_WAL_BYTES` | `0` | WAL byte size that triggers compaction when set |
+| `VDB_CONFIG` | unset | Path to a config file whose entries override the environment |
+
+## Config file
+
+When `VDB_CONFIG` is set, VDB reads a `key = value` file.
+Blank lines and lines starting with `#` are ignored.
+File entries override environment variables with the same setting.
+Unknown keys are rejected.
+The recognised keys are `data_dir`, `listen_addr`, `password`, `password_hash`, `max_wal_records`, and `max_wal_bytes`.
+
+```text
+# vdb.conf
+listen_addr = 0.0.0.0:7680
+max_wal_records = 1000
+```
+
+## Hot reload
+
+Sending `SIGHUP` to a running VDB process re-reads the configuration.
+A changed `listen_addr` rebinds the listener without dropping existing connections.
+A failed rebind keeps the old listener serving.
+Changed credentials apply to new connections only.
+A changed compaction policy applies to subsequent requests.
+Changing `data_dir` at runtime is rejected.
 
 Run VDB from source from the repository root.
 

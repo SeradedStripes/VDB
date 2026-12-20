@@ -7,13 +7,31 @@ import networking
 import os
 import sync.stdatomic
 import time
+import zero_downtime
 
 __global (
-	g_stop = stdatomic.new_atomic(0)
+	g_stop   = stdatomic.new_atomic(0)
+	g_reload = stdatomic.new_atomic(0)
 )
 
 fn on_signal(_ os.Signal) {
 	g_stop.store(1)
+}
+
+fn on_reload(_ os.Signal) {
+	g_reload.store(1)
+}
+
+fn apply_reload(mut server networking.Server, mut cfg config.Config, mut logger logging.Logger) {
+	reloaded := config.load() or {
+		logger.error('reload failed', logging.str_field('error', err.msg()))
+		return
+	}
+	zero_downtime.apply(mut server, cfg, reloaded, mut logger) or {
+		logger.error('reload apply failed', logging.str_field('error', err.msg()))
+		return
+	}
+	cfg = reloaded
 }
 
 fn run_server(mut server networking.Server, done chan bool) {
@@ -31,7 +49,7 @@ fn main() {
 		color:     true
 		sink:      logging.new_console_sink(.pretty, true)
 	})
-	cfg := config.load() or {
+	mut cfg := config.load() or {
 		boot_log.error('config error', logging.str_field('error', err.msg()))
 		exit(1)
 	}
@@ -50,10 +68,16 @@ fn main() {
 	}
 	os.signal_opt(.int, on_signal) or {}
 	os.signal_opt(.term, on_signal) or {}
+	os.signal_opt(.hup, on_reload) or {}
 	done := chan bool{cap: 1}
 	go run_server(mut &server, done)
 	boot_log.info('vdb ready', logging.str_field('addr', cfg.listen_addr), logging.str_field('dir', cfg.data_dir))
 	for g_stop.load() == 0 {
+		if g_reload.load() == 1 {
+			g_reload.store(0)
+			mut reload_log := boot_log.child('reload')
+			apply_reload(mut server, mut cfg, mut reload_log)
+		}
 		if done.len > 0 {
 			_ = <-done
 			networking.close(mut server) or {
