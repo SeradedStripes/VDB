@@ -208,6 +208,13 @@ Every `GROUP BY` column must be selected.
 `ORDER BY column` sorts matching rows and accepts an optional `ASC` or `DESC`.
 `ORDER BY` is not allowed with aggregates.
 `LIMIT n` keeps at most `n` result rows and requires a non-negative integer literal.
+`OFFSET m` skips the first `m` rows and requires `LIMIT` plus a non-negative integer literal.
+`DISTINCT` after `DATA.QUERY` removes duplicate projected rows, keeping the first in result order.
+`DISTINCT` is not allowed with aggregates.
+`HAVING` filters grouped or aggregate rows after aggregation and before `LIMIT`.
+A `HAVING` condition compares a select-listed aggregate against a typed literal.
+The `HAVING` aggregate must appear in the select list with the same function and column.
+The `HAVING` type must match the aggregate output type: `i64` for `COUNT` and `SUM` on integers, `f64` for `AVG`, and the column type for `MIN` and `MAX`.
 A `JOIN` clause may follow the table: `JOIN other ON left /type/ == right` or `LEFT JOIN other ON ...`.
 An `INNER` keyword before `JOIN` is accepted and is the default.
 Multiple `JOIN` clauses may chain in order, and each `ON` may reference any table joined so far.
@@ -232,6 +239,8 @@ DATA.QUERY name, age FROM users WHERE age /i64/ >= 18/
 DATA.QUERY COUNT ALL FROM users WHERE active /bool/ == true/
 DATA.QUERY active, COUNT ALL, SUM age FROM users GROUP BY active/
 DATA.QUERY name FROM users ORDER BY age DESC LIMIT 10/
+DATA.QUERY DISTINCT name FROM users/
+DATA.QUERY age, COUNT ALL FROM users GROUP BY age HAVING COUNT ALL /i64/ > 1 LIMIT 5 OFFSET 5/
 DATA.QUERY users.name, pets.name FROM users JOIN pets ON users.id /i64/ == pets.owner_id/
 ```
 
@@ -380,12 +389,13 @@ data_insert    := 'DATA.INSERT' 'INTO' ident '/' typed_assign_line+ 'DATA' '/'
 typed_assign_line := ident '/' type '/' '=' literal '/'
 data_query     := 'DATA.QUERY' select 'FROM' ident join_opt where_opt group_opt order_opt limit_opt '/'
 join_opt       := ('JOIN' | 'INNER' 'JOIN' | 'LEFT' 'JOIN') ident 'ON' ident '/' type '/' '==' ident | empty
-select         := 'ALL' | select_item (',' select_item)*
+select         := 'DISTINCT'? ('ALL' | select_item (',' select_item)*)
 select_item    := ident | agg
 agg            := ('COUNT' 'ALL' | ('COUNT' | 'SUM' | 'MIN' | 'MAX' | 'AVG') ident)
-group_opt      := 'GROUP' 'BY' ident (',' ident)* | empty
+group_opt      := 'GROUP' 'BY' ident (',' ident)* having_opt | empty
+having_opt     := 'HAVING' agg '/' type '/' ('==' | '!=' | '<' | '>' | '<=' | '>=') literal | empty
 order_opt      := 'ORDER' 'BY' ident ('ASC' | 'DESC')? | empty
-limit_opt      := 'LIMIT' int_literal | empty
+limit_opt      := 'LIMIT' int_literal ('OFFSET' int_literal)? | empty
 data_update    := 'DATA.UPDATE' ident 'SET' typed_assign (',' typed_assign)* where '/'
 typed_assign   := ident '/' type '/' '=' literal
 data_delete    := 'DATA.DELETE' 'FROM' ident where '/'

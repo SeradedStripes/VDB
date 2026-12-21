@@ -1060,3 +1060,84 @@ fn test_three_table_join_all_columns() {
 	assert out[0].rows.len == 2
 	assert out[0].rows[0][5].int_value == 100
 }
+
+fn test_distinct_rows() {
+	mut db := new_database()
+	_ = exec(mut db, prog([
+		'TABLE.CREATE t/',
+		'\ta /i64//',
+		'\tb /str//',
+		'TABLE/',
+		'DATA.INSERT INTO t/',
+		'\ta /i64/ = 1/',
+		'\tb /str/ = "x"/',
+		'DATA/',
+		'DATA.INSERT INTO t/',
+		'\ta /i64/ = 1/',
+		'\tb /str/ = "x"/',
+		'DATA/',
+		'DATA.INSERT INTO t/',
+		'\ta /i64/ = 2/',
+		'\tb /str/ = "x"/',
+		'DATA/',
+		'DATA.INSERT INTO t/',
+		'\ta /i64/ = 1/',
+		'\tb /str/ = "y"/',
+		'DATA/',
+	]))
+	out := exec(mut db, 'DATA.QUERY DISTINCT a FROM t/')
+	assert out[0].rows.len == 2
+	assert out[0].rows[0][0].int_value == 1
+	assert out[0].rows[1][0].int_value == 2
+	out2 := exec(mut db, 'DATA.QUERY DISTINCT ALL FROM t/')
+	assert out2[0].rows.len == 3
+	out3 := exec(mut db, 'DATA.QUERY DISTINCT a FROM t ORDER BY a DESC/')
+	assert out3[0].rows[0][0].int_value == 2
+	assert out3[0].rows[1][0].int_value == 1
+}
+
+fn test_having_filters_groups() {
+	mut db := new_database()
+	seed_three(mut db)
+	out := exec(mut db, 'DATA.QUERY active, COUNT ALL FROM users GROUP BY active HAVING COUNT ALL /i64/ > 1/')
+	assert out[0].rows.len == 1
+	assert out[0].rows[0][0].bool_value == true
+	assert out[0].rows[0][1].int_value == 2
+	out2 := exec(mut db, 'DATA.QUERY active, SUM age FROM users GROUP BY active HAVING SUM age /i64/ >= 80/')
+	assert out2[0].rows.len == 1
+	assert out2[0].rows[0][1].int_value == 80
+}
+
+fn test_having_without_group_filters_single_row() {
+	mut db := new_database()
+	seed_three(mut db)
+	out := exec(mut db, 'DATA.QUERY COUNT ALL FROM users HAVING COUNT ALL /i64/ >= 3/')
+	assert out[0].rows.len == 1
+	assert out[0].rows[0][0].int_value == 3
+	empty := exec(mut db, 'DATA.QUERY COUNT ALL FROM users HAVING COUNT ALL /i64/ > 3/')
+	assert empty[0].rows.len == 0
+}
+
+fn test_limit_offset_pagination() {
+	mut db := new_database()
+	seed_three(mut db)
+	page1 := exec(mut db, 'DATA.QUERY name FROM users ORDER BY age LIMIT 2 OFFSET 0/')
+	assert page1[0].rows.len == 2
+	assert page1[0].rows[0][0].string_value == 'Bo'
+	page2 := exec(mut db, 'DATA.QUERY name FROM users ORDER BY age LIMIT 2 OFFSET 2/')
+	assert page2[0].rows.len == 1
+	assert page2[0].rows[0][0].string_value == 'Cy'
+	beyond := exec(mut db, 'DATA.QUERY name FROM users ORDER BY age LIMIT 2 OFFSET 10/')
+	assert beyond[0].rows.len == 0
+	offset_only := exec(mut db, 'DATA.QUERY name FROM users ORDER BY age LIMIT 100 OFFSET 1/')
+	assert offset_only[0].rows.len == 2
+	assert offset_only[0].rows[0][0].string_value == 'Ada'
+}
+
+fn test_group_limit_offset() {
+	mut db := new_database()
+	seed_three(mut db)
+	out := exec(mut db, 'DATA.QUERY active, COUNT ALL FROM users GROUP BY active LIMIT 1 OFFSET 1/')
+	assert out[0].rows.len == 1
+	assert out[0].rows[0][0].bool_value == true
+}

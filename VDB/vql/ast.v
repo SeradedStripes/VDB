@@ -149,20 +149,36 @@ pub:
 	right_column string
 }
 
+// A HAVING filter over one aggregate that also appears in the select list.
+pub struct Having {
+pub:
+	func   AggFunc
+	column string
+	all    bool
+	typ    ValType
+	op     CmpOp
+	value  Literal
+}
+
 // A DATA.QUERY instruction.
 // `all` is true when the ALL keyword selected every column.
 // Plain columns and aggregates cannot mix without GROUP BY.
 // ORDER BY is rejected when aggregates are present.
+// DISTINCT is rejected when aggregates are present.
+// OFFSET requires LIMIT.
 pub struct Query {
 pub:
 	table      string
 	columns    []string
 	all        bool
+	distinct   bool
 	joins      []JoinClause
 	aggregates []Aggregate
 	group_by   []string
+	having     ?Having
 	order_by   ?OrderBy
 	limit      ?int
+	offset     ?int
 	cond       ?Condition
 }
 

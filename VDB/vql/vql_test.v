@@ -792,3 +792,33 @@ fn test_multi_join_parses_and_prints() {
 fn test_multi_join_self_join_rejected() {
 	assert parse_err('DATA.QUERY ALL FROM users JOIN pets ON id /i64/ == owner_id JOIN users ON id /i64/ == owner_id/').contains('self joins')
 }
+
+fn test_distinct_having_offset_parse_and_print() {
+	input := prog([
+		'DATA.QUERY DISTINCT name FROM users/',
+		'DATA.QUERY age, COUNT ALL FROM users GROUP BY age HAVING COUNT ALL /i64/ > 1/',
+		'DATA.QUERY ALL FROM users ORDER BY age LIMIT 10 OFFSET 5/',
+		'DATA.QUERY COUNT ALL FROM users HAVING COUNT ALL /i64/ >= 3 LIMIT 1 OFFSET 0/',
+	])
+	p := must_parse(input)
+	q0 := as_query(p.statements[0])
+	assert q0.distinct == true
+	q1 := as_query(p.statements[1])
+	having := q1.having or { panic('missing having') }
+	assert having.func == AggFunc.count
+	assert having.all == true
+	assert having.op == CmpOp.gt
+	assert having.value.int_value == 1
+	q2 := as_query(p.statements[2])
+	assert q2.limit or { -1 } == 10
+	assert q2.offset or { -1 } == 5
+	assert program_to_vql(p) == input
+}
+
+fn test_distinct_having_offset_errors() {
+	assert parse_err('DATA.QUERY DISTINCT COUNT ALL FROM users/').contains('DISTINCT is not allowed with aggregates')
+	assert parse_err('DATA.QUERY ALL FROM users HAVING COUNT ALL /i64/ > 1/').contains('HAVING requires an aggregate')
+	assert parse_err('DATA.QUERY COUNT ALL FROM users HAVING SUM id /i64/ > 1/').contains('must also appear in the select list')
+	assert parse_err('DATA.QUERY ALL FROM users OFFSET 5/').contains('OFFSET requires LIMIT')
+	assert parse_err('DATA.QUERY ALL FROM users LIMIT 5 OFFSET -1/').contains('non-negative')
+}

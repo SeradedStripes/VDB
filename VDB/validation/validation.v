@@ -285,6 +285,31 @@ fn validate_statement(stmt vql.Statement, mut catalog map[string][]vql.ColumnDef
 				return error('unknown column ${group_col} in table ${stmt.table}')
 			}
 		}
+		if having := stmt.having {
+			mut found := false
+			mut agg_typ := vql.ValType.int
+			for agg in stmt.aggregates {
+				if agg.func == having.func && agg.column == having.column && agg.all == having.all {
+					found = true
+					match agg.func {
+						.count { agg_typ = .int }
+						.avg { agg_typ = .float }
+						else {
+							col := find_column(schema, agg.column) or {
+								return error('unknown column ${agg.column} in table ${stmt.table}')
+							}
+							agg_typ = col.typ
+						}
+					}
+				}
+			}
+			if !found {
+				return error('HAVING aggregate must also appear in the select list')
+			}
+			if having.typ != agg_typ {
+				return error('type mismatch in HAVING: expected ${type_name(agg_typ)}, found ${type_name(having.typ)}')
+			}
+		}
 		if order := stmt.order_by {
 			find_column(schema, order.column) or {
 				return error('unknown column ${order.column} in table ${stmt.table}')

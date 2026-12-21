@@ -539,6 +539,11 @@ fn (mut p Parser) parse_query_line(line SourceLine) !Statement {
 	c.expect_word('DATA')!
 	c.expect_kind(.dot, "'.'")!
 	c.expect_word('QUERY')!
+	mut distinct := false
+	if c.peek_text() == 'DISTINCT' {
+		c.next_tok()!
+		distinct = true
+	}
 	mut all := false
 	mut columns := []string{}
 	mut aggregates := []Aggregate{}
@@ -648,6 +653,62 @@ fn (mut p Parser) parse_query_line(line SourceLine) !Statement {
 	} else if aggregates.len > 0 && columns.len > 0 {
 		return error('line ${line.num}: plain columns and aggregates require GROUP BY')
 	}
+	if distinct && aggregates.len > 0 {
+		return error('line ${line.num}: DISTINCT is not allowed with aggregates')
+	}
+	mut having := ?Having(none)
+	if c.peek_text() == 'HAVING' {
+		c.next_tok()!
+		if aggregates.len == 0 {
+			return error('line ${line.num}: HAVING requires an aggregate in DATA.QUERY')
+		}
+		having_func := agg_func_from_word(c.peek_text()) or {
+			return error('line ${line.num}: HAVING requires an aggregate condition')
+		}
+		c.next_tok()!
+		mut having_agg := Aggregate{
+			func: having_func
+		}
+		if having_func == AggFunc.count && c.peek_text() == 'ALL' {
+			c.next_tok()!
+			having_agg.all = true
+		} else {
+			having_agg.column = c.expect_ident()!
+		}
+		mut having_selected := false
+		for existing in aggregates {
+			if existing.func == having_agg.func && existing.column == having_agg.column
+				&& existing.all == having_agg.all {
+				having_selected = true
+			}
+		}
+		if !having_selected {
+			return error('line ${line.num}: HAVING aggregate must also appear in the select list')
+		}
+		having_typ := c.parse_type_marker()!
+		having_op_tok := c.next_tok()!
+		mut having_op := CmpOp.eq
+		match having_op_tok.kind {
+			.eqeq { having_op = .eq }
+			.neq { having_op = .ne }
+			.lt { having_op = .lt }
+			.gt { having_op = .gt }
+			.le { having_op = .le }
+			.ge { having_op = .ge }
+			else {
+				return error('line ${line.num}: expected a comparison operator in HAVING but found ${describe_token(having_op_tok)}')
+			}
+		}
+		having_value := c.parse_literal(having_typ)!
+		having = Having{
+			func:   having_agg.func
+			column: having_agg.column
+			all:    having_agg.all
+			typ:    having_typ
+			op:     having_op
+			value:  having_value
+		}
+	}
 	mut order_by := ?OrderBy(none)
 	if c.peek_text() == 'ORDER' {
 		c.next_tok()!
@@ -684,17 +745,38 @@ fn (mut p Parser) parse_query_line(line SourceLine) !Statement {
 		}
 		limit = int(limit_value)
 	}
+	mut offset := ?int(none)
+	if c.peek_text() == 'OFFSET' {
+		c.next_tok()!
+		if limit == none {
+			return error('line ${line.num}: OFFSET requires LIMIT')
+		}
+		offset_tok := c.next_tok()!
+		if offset_tok.kind != .int_lit || offset_tok.text.starts_with('-') {
+			return error('line ${line.num}: OFFSET requires a non-negative integer literal')
+		}
+		offset_value := parse_i64_checked(offset_tok.text) or {
+			return error('line ${line.num}: OFFSET is out of range')
+		}
+		if offset_value > i64(2147483647) {
+			return error('line ${line.num}: OFFSET is out of range')
+		}
+		offset = int(offset_value)
+	}
 	c.expect_kind(.slash, "'/' terminator")!
 	c.expect_end()!
 	return Statement(Query{
 		table:      table
 		columns:    columns
 		all:        all
+		distinct:   distinct
 		joins:      joins
 		aggregates: aggregates
 		group_by:   group_by
+		having:     having
 		order_by:   order_by
 		limit:      limit
+		offset:     offset
 		cond:       cond
 	})
 }

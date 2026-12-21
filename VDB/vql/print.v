@@ -153,7 +153,11 @@ fn statement_lines(stmt Statement, indent int) []string {
 			}
 			items << name
 		}
-		mut line := '${prefix}DATA.QUERY ${items.join(', ')} FROM ${stmt.table}'
+		mut line := '${prefix}DATA.QUERY '
+		if stmt.distinct {
+			line += 'DISTINCT '
+		}
+		line += '${items.join(', ')} FROM ${stmt.table}'
 		for join in stmt.joins {
 			if join.kind == JoinKind.left {
 				line += ' LEFT JOIN ${join.table}'
@@ -168,6 +172,15 @@ fn statement_lines(stmt Statement, indent int) []string {
 		if stmt.group_by.len > 0 {
 			line += ' GROUP BY ${stmt.group_by.join(', ')}'
 		}
+		if having := stmt.having {
+			mut hname := agg_func_name(having.func)
+			if having.all {
+				hname += ' ALL'
+			} else {
+				hname += ' ${having.column}'
+			}
+			line += ' HAVING ${hname} /${syntax_type_name(having.typ)}/ ${op_symbol(having.op)} ${literal_text(having.value)}'
+		}
 		if order := stmt.order_by {
 			line += ' ORDER BY ${order.column}'
 			if order.order == SortOrder.desc {
@@ -176,6 +189,9 @@ fn statement_lines(stmt Statement, indent int) []string {
 		}
 		if limit := stmt.limit {
 			line += ' LIMIT ${limit}'
+		}
+		if offset := stmt.offset {
+			line += ' OFFSET ${offset}'
 		}
 		line += '/'
 		return [line]

@@ -759,6 +759,42 @@ fn finalize_agg(state AggState, agg vql.Aggregate, col_typ vql.ValType) types.Va
 	return state.max
 }
 
+fn dedupe_rows(rows [][]types.Value) [][]types.Value {
+	mut seen := map[string]bool{}
+	mut out := [][]types.Value{}
+	for row in rows {
+		mut key := ''
+		for value in row {
+			key += types.encode(value)
+			key += ' '
+		}
+		if key in seen {
+			continue
+		}
+		seen[key] = true
+		out << row
+	}
+	return out
+}
+
+fn window_rows(rows [][]types.Value, limit ?int, offset ?int) [][]types.Value {
+	mut start := 0
+	if off := offset {
+		start = off
+	}
+	if start >= rows.len {
+		return [][]types.Value{}
+	}
+	mut end := rows.len
+	if lim := limit {
+		end = start + lim
+		if end > rows.len {
+			end = rows.len
+		}
+	}
+	return rows[start..end].clone()
+}
+
 struct SortableRow {
 	sort_value types.Value
 	desc       bool
@@ -1034,11 +1070,6 @@ fn execute_join_query(stmt vql.Query, db Database, mut outcomes []QueryResult) !
 		}
 		matched = ordered.clone()
 	}
-	if limit := stmt.limit {
-		if matched.len > limit {
-			matched = matched[..limit].clone()
-		}
-	}
 	mut out_rows := [][]types.Value{}
 	for row in matched {
 		mut projected := []types.Value{}
@@ -1047,6 +1078,10 @@ fn execute_join_query(stmt vql.Query, db Database, mut outcomes []QueryResult) !
 		}
 		out_rows << projected
 	}
+	if stmt.distinct {
+		out_rows = dedupe_rows(out_rows)
+	}
+	out_rows = window_rows(out_rows, stmt.limit, stmt.offset)
 	outcomes << QueryResult{
 		columns: resolved
 		rows:    out_rows
@@ -1166,15 +1201,14 @@ fn execute_query(stmt vql.Query, db Database, mut outcomes []QueryResult) ! {
 		}
 		matched = ordered.clone()
 	}
-	if limit := stmt.limit {
-		if matched.len > limit {
-			matched = matched[..limit].clone()
-		}
-	}
 	mut out_rows := [][]types.Value{}
 	for row in matched {
 		out_rows << project_row(row, resolved, table.columns)
 	}
+	if stmt.distinct {
+		out_rows = dedupe_rows(out_rows)
+	}
+	out_rows = window_rows(out_rows, stmt.limit, stmt.offset)
 	outcomes << QueryResult{
 		columns:       resolved
 		rows:          out_rows
@@ -1246,13 +1280,29 @@ fn execute_aggregate(stmt vql.Query, table Table, mut outcomes []QueryResult) ! 
 		}
 		groups[key] = group
 	}
+	mut having_idx := -1
+	if having := stmt.having {
+		for ai, agg in stmt.aggregates {
+			if agg.func == having.func && agg.column == having.column && agg.all == having.all {
+				having_idx = ai
+			}
+		}
+	}
 	mut result_rows := [][]types.Value{}
 	if stmt.group_by.len == 0 && groups.len == 0 {
 		mut row := []types.Value{}
 		for ai, agg in stmt.aggregates {
 			row << finalize_agg(AggState{}, agg, agg_col_typs[ai])
 		}
-		result_rows << row
+		mut include := true
+		if having := stmt.having {
+			if having_idx >= 0 {
+				include = compare_values(row[having_idx], literal_to_value(having.value), having.op)!
+			}
+		}
+		if include {
+			result_rows << row
+		}
 	} else {
 		mut ordered := []SortableGroup{}
 		for key in group_order {
@@ -1271,14 +1321,17 @@ fn execute_aggregate(stmt vql.Query, table Table, mut outcomes []QueryResult) ! 
 		}
 		ordered.sort_with_compare(compare_sortable_group)
 		for item in ordered {
+			if having := stmt.having {
+				if having_idx >= 0 {
+					if !compare_values(item.row[stmt.group_by.len + having_idx], literal_to_value(having.value), having.op)! {
+						continue
+					}
+				}
+			}
 			result_rows << item.row
 		}
 	}
-	if limit := stmt.limit {
-		if result_rows.len > limit {
-			result_rows = result_rows[..limit].clone()
-		}
-	}
+	result_rows = window_rows(result_rows, stmt.limit, stmt.offset)
 	outcomes << QueryResult{
 		columns:    columns
 		rows:       result_rows
