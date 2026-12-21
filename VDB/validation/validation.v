@@ -22,6 +22,7 @@ fn op_symbol(op vql.CmpOp) string {
 		.gt { sym = '>' }
 		.le { sym = '<=' }
 		.ge { sym = '>=' }
+		.like { sym = 'LIKE' }
 	}
 	return sym
 }
@@ -129,8 +130,19 @@ fn resolve_side_ref(ref string, table_name string, schema []vql.ColumnDef) !vql.
 }
 
 fn validate_ordered_operator(col vql.ColumnDef, op vql.CmpOp) ! {
-	is_ordered_type := col.typ == vql.ValType.int || col.typ == vql.ValType.float
-	if !is_ordered_type && op != vql.CmpOp.eq && op != vql.CmpOp.ne {
+	if col.typ == vql.ValType.int || col.typ == vql.ValType.float {
+		if op == vql.CmpOp.like {
+			return error('invalid operator ${op_symbol(op)} for ${type_name(col.typ)} column ${col.name}')
+		}
+		return
+	}
+	if col.typ == vql.ValType.string {
+		if op != vql.CmpOp.eq && op != vql.CmpOp.ne && op != vql.CmpOp.like {
+			return error('invalid operator ${op_symbol(op)} for ${type_name(col.typ)} column ${col.name}')
+		}
+		return
+	}
+	if op != vql.CmpOp.eq && op != vql.CmpOp.ne {
 		return error('invalid operator ${op_symbol(op)} for ${type_name(col.typ)} column ${col.name}')
 	}
 }
@@ -156,9 +168,22 @@ fn validate_comparison(cmp vql.Comparison, schema []vql.ColumnDef, table string)
 	if cmp.typ != col.typ {
 		return error('type mismatch for column ${col.name} in table ${table}: expected ${type_name(col.typ)}, found ${type_name(cmp.typ)}')
 	}
-	is_ordered_type := col.typ == vql.ValType.int || col.typ == vql.ValType.float
-	if !is_ordered_type && cmp.op != vql.CmpOp.eq && cmp.op != vql.CmpOp.ne {
-		return error('invalid operator ${op_symbol(cmp.op)} for ${type_name(col.typ)} column ${col.name} in table ${table}')
+	validate_ordered_operator(col, cmp.op) or {
+		return error('${err.msg()} in table ${table}')
+	}
+}
+
+fn validate_in_condition(node vql.InCondition, schema []vql.ColumnDef, table string) ! {
+	col := find_column(schema, node.column) or {
+		return error('unknown column ${node.column} in table ${table}')
+	}
+	if node.typ != col.typ {
+		return error('type mismatch for column ${col.name} in table ${table}: expected ${type_name(col.typ)}, found ${type_name(node.typ)}')
+	}
+	for value in node.values {
+		if value.typ != col.typ {
+			return error('type mismatch for column ${col.name} in table ${table}: expected ${type_name(col.typ)}, found ${type_name(value.typ)}')
+		}
 	}
 }
 
@@ -168,6 +193,8 @@ fn validate_condition(cond vql.Condition, schema []vql.ColumnDef, table string) 
 			validate_comparison(node, schema, table)!
 		} else if node is vql.GroupCondition {
 			validate_condition(node.cond, schema, table)!
+		} else if node is vql.InCondition {
+			validate_in_condition(node, schema, table)!
 		}
 	}
 }

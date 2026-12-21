@@ -406,6 +406,7 @@ fn op_symbol(op vql.CmpOp) string {
 		.gt { sym = '>' }
 		.le { sym = '<=' }
 		.ge { sym = '>=' }
+		.like { sym = 'LIKE' }
 	}
 	return sym
 }
@@ -523,8 +524,38 @@ fn apply_cmp(cmp int, op vql.CmpOp) bool {
 		.gt { result = cmp > 0 }
 		.le { result = cmp <= 0 }
 		.ge { result = cmp >= 0 }
+		.like { result = false }
 	}
 	return result
+}
+
+// Matches text against a SQL-style pattern.
+// Percent matches any run of bytes and underscore matches exactly one byte.
+fn like_match(pattern string, text string) bool {
+	mut p := 0
+	mut t := 0
+	mut star := -1
+	mut match_pos := 0
+	for t < text.len {
+		if p < pattern.len && (pattern[p] == text[t] || pattern[p] == `_`) {
+			p++
+			t++
+		} else if p < pattern.len && pattern[p] == `%` {
+			star = p
+			match_pos = t
+			p++
+		} else if star != -1 {
+			p = star + 1
+			match_pos++
+			t = match_pos
+		} else {
+			return false
+		}
+	}
+	for p < pattern.len && pattern[p] == `%` {
+		p++
+	}
+	return p == pattern.len
 }
 
 fn compare_values(a types.Value, b types.Value, op vql.CmpOp) !bool {
@@ -543,6 +574,9 @@ fn compare_values(a types.Value, b types.Value, op vql.CmpOp) !bool {
 		}
 		if op == vql.CmpOp.ne {
 			return a.string_value != b.string_value
+		}
+		if op == vql.CmpOp.like {
+			return like_match(b.string_value, a.string_value)
 		}
 		return error('invalid operator ${op_symbol(op)} for string values')
 	}
@@ -571,6 +605,26 @@ fn eval_comparison(cmp vql.Comparison, schema []vql.ColumnDef, row []types.Value
 	return compare_values(row[idx], operand, cmp.op)
 }
 
+fn eval_in_condition(node vql.InCondition, schema []vql.ColumnDef, row []types.Value, table string) !bool {
+	idx := column_index(schema, node.column)
+	if idx < 0 {
+		return error('unknown column ${node.column} in table ${table}')
+	}
+	if row.len != schema.len {
+		return error('row width mismatch in table ${table}')
+	}
+	col := schema[idx]
+	if node.typ != col.typ {
+		return error('type mismatch for column ${col.name} in table ${table}: expected ${syntax_type_name(col.typ)}, found ${syntax_type_name(node.typ)}')
+	}
+	for value in node.values {
+		if compare_values(row[idx], literal_to_value(value), vql.CmpOp.eq)! {
+			return true
+		}
+	}
+	return false
+}
+
 fn eval_condition(cond vql.Condition, schema []vql.ColumnDef, row []types.Value, table string) !bool {
 	if cond.nodes.len == 0 || cond.joins.len + 1 != cond.nodes.len {
 		return error('malformed condition in table ${table}')
@@ -581,6 +635,8 @@ fn eval_condition(cond vql.Condition, schema []vql.ColumnDef, row []types.Value,
 			results << eval_comparison(node, schema, row, table)!
 		} else if node is vql.GroupCondition {
 			results << eval_condition(node.cond, schema, row, table)!
+		} else if node is vql.InCondition {
+			results << eval_in_condition(node, schema, row, table)!
 		}
 	}
 	mut result := results[0]
@@ -909,6 +965,25 @@ fn eval_multi_comparison(cmp vql.Comparison, sides []JoinSide, row []types.Value
 	return compare_values(row[pos], operand, cmp.op)
 }
 
+fn eval_multi_in_condition(node vql.InCondition, sides []JoinSide, row []types.Value) !bool {
+	pos := resolve_side_position(node.column, sides)
+	if pos < 0 {
+		return error('unknown or ambiguous column ${node.column}')
+	}
+	col := resolve_side_column(node.column, sides) or {
+		return error('unknown column ${node.column}')
+	}
+	if node.typ != col.typ {
+		return error('type mismatch for column ${col.name}: expected ${syntax_type_name(col.typ)}, found ${syntax_type_name(node.typ)}')
+	}
+	for value in node.values {
+		if compare_values(row[pos], literal_to_value(value), vql.CmpOp.eq)! {
+			return true
+		}
+	}
+	return false
+}
+
 fn eval_multi_condition(cond vql.Condition, sides []JoinSide, row []types.Value) !bool {
 	mut results := []bool{}
 	for node in cond.nodes {
@@ -916,6 +991,8 @@ fn eval_multi_condition(cond vql.Condition, sides []JoinSide, row []types.Value)
 			results << eval_multi_comparison(node, sides, row)!
 		} else if node is vql.GroupCondition {
 			results << eval_multi_condition(node.cond, sides, row)!
+		} else if node is vql.InCondition {
+			results << eval_multi_in_condition(node, sides, row)!
 		}
 	}
 	mut result := results[0]

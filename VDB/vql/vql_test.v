@@ -822,3 +822,34 @@ fn test_distinct_having_offset_errors() {
 	assert parse_err('DATA.QUERY ALL FROM users OFFSET 5/').contains('OFFSET requires LIMIT')
 	assert parse_err('DATA.QUERY ALL FROM users LIMIT 5 OFFSET -1/').contains('non-negative')
 }
+
+fn test_in_and_like_parse_and_print() {
+	input := prog([
+		'DATA.QUERY ALL FROM users WHERE id /i64/ IN (1, 2, 3)/',
+		'DATA.QUERY ALL FROM users WHERE name /str/ LIKE "Ada%"/',
+		'DATA.QUERY ALL FROM users WHERE (name /str/ LIKE "%a_" OR id /i64/ IN (7))/',
+	])
+	p := must_parse(input)
+	q0 := as_query(p.statements[0])
+	cond := q0.cond or { panic('missing cond') }
+	assert cond.nodes.len == 1
+	if cond.nodes[0] is InCondition {
+		in_node := cond.nodes[0] as InCondition
+		assert in_node.column == 'id'
+		assert in_node.values.len == 3
+		assert in_node.values[2].int_value == 3
+	} else {
+		assert false
+	}
+	q1 := as_query(p.statements[1])
+	cond1 := q1.cond or { panic('missing cond') }
+	assert as_comparison(cond1.nodes[0]).op == CmpOp.like
+	assert program_to_vql(p) == input
+}
+
+fn test_in_and_like_errors() {
+	assert parse_err('DATA.QUERY ALL FROM users WHERE id /i64/ IN ()/').contains('at least one value')
+	assert parse_err('DATA.QUERY ALL FROM users WHERE id /i64/ IN (1, "x")/').contains('integer literal')
+	assert parse_err('DATA.QUERY ALL FROM users WHERE id /i64/ LIKE "1%"/').contains('LIKE requires a str operand')
+	assert parse_err('DATA.QUERY ALL FROM users WHERE id /i64/ IN (1/').contains('IN list')
+}

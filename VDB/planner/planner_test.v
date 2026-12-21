@@ -1141,3 +1141,48 @@ fn test_group_limit_offset() {
 	assert out[0].rows.len == 1
 	assert out[0].rows[0][0].bool_value == true
 }
+
+fn test_in_condition_execution() {
+	mut db := new_database()
+	seed_three(mut db)
+	out := exec(mut db, 'DATA.QUERY name FROM users WHERE id /i64/ IN (1, 3)/')
+	assert out[0].rows.len == 2
+	assert out[0].rows[0][0].string_value == 'Ada'
+	assert out[0].rows[1][0].string_value == 'Cy'
+	none_match := exec(mut db, 'DATA.QUERY name FROM users WHERE id /i64/ IN (99)/')
+	assert none_match[0].rows.len == 0
+	strings := exec(mut db, 'DATA.QUERY name FROM users WHERE name /str/ IN ("Ada", "Bo")/')
+	assert strings[0].rows.len == 2
+	with_and := exec(mut db, 'DATA.QUERY name FROM users WHERE id /i64/ IN (1, 2) AND active /bool/ == true/')
+	assert with_and[0].rows.len == 1
+	assert with_and[0].rows[0][0].string_value == 'Ada'
+}
+
+fn test_like_condition_execution() {
+	mut db := new_database()
+	seed_three(mut db)
+	prefix := exec(mut db, 'DATA.QUERY name FROM users WHERE name /str/ LIKE "A%"/')
+	assert prefix[0].rows.len == 1
+	assert prefix[0].rows[0][0].string_value == 'Ada'
+	suffix := exec(mut db, 'DATA.QUERY name FROM users WHERE name /str/ LIKE "%o"/')
+	assert suffix[0].rows.len == 1
+	assert suffix[0].rows[0][0].string_value == 'Bo'
+	underscore := exec(mut db, 'DATA.QUERY name FROM users WHERE name /str/ LIKE "_y"/')
+	assert underscore[0].rows.len == 1
+	assert underscore[0].rows[0][0].string_value == 'Cy'
+	exact := exec(mut db, 'DATA.QUERY name FROM users WHERE name /str/ LIKE "Ada"/')
+	assert exact[0].rows.len == 1
+	all := exec(mut db, 'DATA.QUERY name FROM users WHERE name /str/ LIKE "%"/')
+	assert all[0].rows.len == 3
+	none_match := exec(mut db, 'DATA.QUERY name FROM users WHERE name /str/ LIKE "zz%"/')
+	assert none_match[0].rows.len == 0
+}
+
+fn test_like_and_in_in_join() {
+	mut db := new_database()
+	seed_join_tables(mut db)
+	out := exec(mut db, 'DATA.QUERY users.name, pets.name FROM users JOIN pets ON users.id /i64/ == pets.owner_id WHERE pets.name /str/ LIKE "R%" OR pets.id /i64/ IN (12)/')
+	assert out[0].rows.len == 2
+	assert out[0].rows[0][1].string_value == 'Rex'
+	assert out[0].rows[1][1].string_value == 'Zed'
+}

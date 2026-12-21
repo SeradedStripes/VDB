@@ -22,6 +22,7 @@ fn op_symbol(op CmpOp) string {
 		.gt { sym = '>' }
 		.le { sym = '<=' }
 		.ge { sym = '>=' }
+		.like { sym = 'LIKE' }
 	}
 	return sym
 }
@@ -66,6 +67,13 @@ fn comparison_text(cmp Comparison) string {
 fn node_text(node CondNode) string {
 	if node is Comparison {
 		return comparison_text(node)
+	}
+	if node is InCondition {
+		mut values := []string{}
+		for value in node.values {
+			values << literal_text(value)
+		}
+		return '${node.column} /${syntax_type_name(node.typ)}/ IN (${values.join(', ')})'
 	}
 	if node is GroupCondition {
 		return '(${condition_text(node.cond)})'

@@ -238,6 +238,18 @@ fn (mut c Cursor) parse_comparison() !Comparison {
 	column := c.expect_column_ref()!
 	typ := c.parse_type_marker()!
 	op_tok := c.next_tok()!
+	if op_tok.kind == .word && op_tok.text == 'LIKE' {
+		if typ != ValType.string {
+			return error('line ${c.num}: LIKE requires a str operand, found ${typ.str()}')
+		}
+		pattern := c.parse_literal(typ)!
+		return Comparison{
+			column: column
+			typ:    typ
+			op:     .like
+			value:  pattern
+		}
+	}
 	mut op := CmpOp.eq
 	match op_tok.kind {
 		.eqeq { op = .eq }
@@ -270,6 +282,42 @@ fn (mut c Cursor) parse_condition_factor() !CondNode {
 		return CondNode(GroupCondition{
 			cond: inner
 		})
+	}
+	if c.peek_kind() == .word && is_valid_ident(c.peek_text()) {
+		// Look ahead for `column /type/ IN (...)` without consuming on mismatch.
+		saved := c.pos
+		column := c.expect_column_ref()!
+		typ := c.parse_type_marker() or {
+			c.pos = saved
+			cmp := c.parse_comparison()!
+			return CondNode(cmp)
+		}
+		if c.peek_kind() == .word && c.peek_text() == 'IN' {
+			c.next_tok()!
+			c.expect_kind(.lparen, "'(' after IN")!
+			mut values := []Literal{}
+			for {
+				if c.peek_kind() == .rparen {
+					break
+				}
+				values << c.parse_literal(typ)!
+				if c.peek_kind() == .comma {
+					c.next_tok()!
+					continue
+				}
+				break
+			}
+			c.expect_kind(.rparen, "')' after IN list")!
+			if values.len == 0 {
+				return error('line ${c.num}: IN requires at least one value')
+			}
+			return CondNode(InCondition{
+				column: column
+				typ:    typ
+				values: values
+			})
+		}
+		c.pos = saved
 	}
 	cmp := c.parse_comparison()!
 	return CondNode(cmp)

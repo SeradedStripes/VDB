@@ -272,6 +272,10 @@ DATA.DELETE FROM users WHERE id /i64/ == 1/
 
 A comparison has the form `column /type/ operator literal`.
 The operators are `==`, `!=`, `<`, `>`, `<=`, and `>=`.
+The `LIKE` operator is available on `str` columns and takes a string pattern.
+In a `LIKE` pattern, `%` matches any run of bytes and `_` matches exactly one byte.
+Membership is written `column /type/ IN (literal, literal, ...)`.
+An `IN` list requires at least one literal and every literal must match the operand type.
 The `=` token is assignment only and is never an equality operator.
 Comparisons and condition groups join with the uppercase keywords `AND` and `OR`.
 Parentheses group comparisons into a single condition element.
@@ -402,8 +406,9 @@ data_delete    := 'DATA.DELETE' 'FROM' ident where '/'
 where_opt      := 'WHERE' condition | empty
 where          := 'WHERE' condition
 condition      := factor (('AND' | 'OR') factor)*
-factor         := comparison | '(' condition ')'
-comparison     := ident '/' type '/' ('==' | '!=' | '<' | '>' | '<=' | '>=') literal
+factor         := comparison | in_condition | '(' condition ')'
+in_condition   := ident '/' type '/' 'IN' '(' literal (',' literal)* ')'
+comparison     := ident '/' type '/' ('==' | '!=' | '<' | '>' | '<=' | '>=' | 'LIKE') literal
 index_create   := 'INDEX.CREATE' ident 'ON' ident '(' ident ')' 'BTREE'? '/'
 index_drop     := 'INDEX.DROP' ident '/'
 tx_block       := 'TX.BEGIN' '/' data_instruction+ tx_outcome 'TX' '/'

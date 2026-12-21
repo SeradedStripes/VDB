@@ -466,3 +466,12 @@ fn test_having_type_rules() {
 	assert validate_err('DATA.QUERY age, COUNT ALL FROM users GROUP BY age HAVING COUNT ALL /str/ == "x"/',
 		users_catalog()).contains('type mismatch')
 }
+
+fn test_in_and_like_validation() {
+	must_validate('DATA.QUERY ALL FROM users WHERE id /i64/ IN (1, 2)/', users_catalog())
+	must_validate('DATA.QUERY ALL FROM users WHERE name /str/ LIKE "A%"/', users_catalog())
+	assert validate_err('DATA.QUERY ALL FROM users WHERE nope /i64/ IN (1)/', users_catalog()).contains('unknown column')
+	assert validate_err('DATA.QUERY ALL FROM users WHERE id /str/ IN ("1")/', users_catalog()).contains('type mismatch')
+	assert validate_err('DATA.QUERY ALL FROM users WHERE name /str/ < "A"/', users_catalog()).contains('invalid operator')
+	assert validate_err('DATA.QUERY ALL FROM users WHERE active /bool/ <= true/', users_catalog()).contains('invalid operator')
+}

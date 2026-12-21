@@ -51,6 +51,7 @@ pub enum CmpOp {
 	gt
 	le
 	ge
+	like
 }
 
 // A connector between two comparisons in a WHERE condition.
@@ -74,8 +75,16 @@ pub:
 	cond Condition
 }
 
-// One element of a condition - a comparison or a parenthesized group.
-pub type CondNode = Comparison | GroupCondition
+// A membership test of one typed column against a literal list, as in `id /i64/ IN (1, 2)`.
+pub struct InCondition {
+pub:
+	column string
+	typ    ValType
+	values []Literal
+}
+
+// One element of a condition - a comparison, a parenthesized group, or a membership test.
+pub type CondNode = Comparison | GroupCondition | InCondition
 
 // A chain of condition elements joined by AND or OR.
 // The parser guarantees joins holds exactly one fewer entry than nodes.
@@ -312,6 +321,17 @@ pub fn rename_condition_column(cond Condition, old_name string, new_name string)
 			nodes << CondNode(GroupCondition{
 				cond: rename_condition_column(node.cond, old_name, new_name)
 			})
+		} else if node is InCondition {
+			col_name := if node.column == old_name { new_name } else { node.column }
+			mut values := []Literal{}
+			for value in node.values {
+				values << value
+			}
+			nodes << CondNode(InCondition{
+				column: col_name
+				typ:    node.typ
+				values: values
+			})
 		}
 	}
 	return Condition{
@@ -346,4 +366,16 @@ pub fn (c ColumnDef) with_checks(checks []Condition) ColumnDef {
 		default_value: c.default_value
 		checks:        checks
 	}
+}
+
+// Returns the VQL spelling of a value type.
+pub fn (t ValType) str() string {
+	mut name := ''
+	match t {
+		.int { name = 'i64' }
+		.string { name = 'str' }
+		.bool { name = 'bool' }
+		.float { name = 'f64' }
+	}
+	return name
 }
