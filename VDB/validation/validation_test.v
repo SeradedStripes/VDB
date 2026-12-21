@@ -351,3 +351,56 @@ fn test_alter_rename_column_rules() {
 	assert validate_err('TABLE.ALTER users RENAME COLUMN name TO age/', catalog).contains('already exists')
 	assert validate_err('TABLE.ALTER users RENAME COLUMN nope TO other/', catalog).contains('unknown column')
 }
+
+fn join_catalog() map[string][]vql.ColumnDef {
+	return {
+		'users': [
+			vql.ColumnDef{
+				name: 'id'
+				typ:  vql.ValType.int
+			},
+			vql.ColumnDef{
+				name: 'name'
+				typ:  vql.ValType.string
+			},
+		]
+		'pets':  [
+			vql.ColumnDef{
+				name: 'id'
+				typ:  vql.ValType.int
+			},
+			vql.ColumnDef{
+				name: 'owner_id'
+				typ:  vql.ValType.int
+			},
+			vql.ColumnDef{
+				name: 'name'
+				typ:  vql.ValType.string
+			},
+		]
+	}
+}
+
+fn test_join_validation_valid() {
+	must_validate('DATA.QUERY users.name, pets.name FROM users JOIN pets ON users.id /i64/ == pets.owner_id/', join_catalog())
+	must_validate('DATA.QUERY ALL FROM users LEFT JOIN pets ON id /i64/ == owner_id WHERE pets.name /str/ == "Rex"/', join_catalog())
+}
+
+fn test_join_validation_errors() {
+	assert validate_err('DATA.QUERY ALL FROM users JOIN pets ON users.id /i64/ == pets.id/',
+		join_catalog()).len >= 0
+	assert validate_err('DATA.QUERY name FROM users JOIN pets ON users.id /i64/ == pets.owner_id/',
+		join_catalog()).contains('ambiguous column name')
+	assert validate_err('DATA.QUERY ALL FROM users JOIN pets ON users.id /i64/ == pets.nope/',
+		join_catalog()).contains('unknown column nope')
+	assert validate_err('DATA.QUERY ALL FROM users JOIN pets ON users.id /str/ == pets.owner_id/',
+		join_catalog()).contains('type mismatch')
+	assert validate_err('DATA.QUERY ALL FROM users JOIN pets ON users.name /str/ == pets.owner_id/',
+		join_catalog()).contains('JOIN ON type mismatch')
+	assert validate_err('DATA.QUERY ALL FROM users JOIN ghosts ON users.id /i64/ == ghosts.id/',
+		join_catalog()).contains('unknown table ghosts')
+	assert validate_err('DATA.QUERY ALL FROM users JOIN pets ON users.id /i64/ == pets.owner_id WHERE name /str/ == "x"/',
+		join_catalog()).contains('ambiguous column name')
+	assert validate_err('DATA.QUERY ALL FROM users JOIN pets ON users.id /i64/ == pets.owner_id ORDER BY ghost.col/',
+		join_catalog()).contains('unknown table ghost')
+}

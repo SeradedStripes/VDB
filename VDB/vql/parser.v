@@ -134,6 +134,17 @@ fn (mut c Cursor) expect_end() ! {
 	}
 }
 
+// Parses an identifier with an optional table qualifier, as in `name` or `users.name`.
+fn (mut c Cursor) expect_column_ref() !string {
+	first := c.expect_ident()!
+	if c.peek_kind() == .dot {
+		c.next_tok()!
+		second := c.expect_ident()!
+		return '${first}.${second}'
+	}
+	return first
+}
+
 fn (mut c Cursor) expect_ident() !string {
 	t := c.next_tok()!
 	if t.kind != .word || !is_valid_ident(t.text) {
@@ -224,7 +235,7 @@ fn (mut c Cursor) parse_typed_assign() !TypedAssign {
 }
 
 fn (mut c Cursor) parse_comparison() !Comparison {
-	column := c.expect_ident()!
+	column := c.expect_column_ref()!
 	typ := c.parse_type_marker()!
 	op_tok := c.next_tok()!
 	mut op := CmpOp.eq
@@ -555,7 +566,7 @@ fn (mut p Parser) parse_query_line(line SourceLine) !Statement {
 				}
 				aggregates << agg
 			} else {
-				name := c.expect_ident()!
+				name := c.expect_column_ref()!
 				if name in columns {
 					return error('line ${line.num}: duplicate column ${name} in DATA.QUERY')
 				}
@@ -569,6 +580,39 @@ fn (mut p Parser) parse_query_line(line SourceLine) !Statement {
 	}
 	c.expect_word('FROM')!
 	table := c.expect_ident()!
+	mut joins := []JoinClause{}
+	if c.peek_text() in ['JOIN', 'INNER', 'LEFT'] {
+		mut kind := JoinKind.inner
+		if c.peek_text() == 'LEFT' {
+			c.next_tok()!
+			kind = .left
+		} else if c.peek_text() == 'INNER' {
+			c.next_tok()!
+		}
+		c.expect_word('JOIN')!
+		join_table := c.expect_ident()!
+		if join_table == table {
+			return error('line ${line.num}: self joins are not supported')
+		}
+		c.expect_word('ON')!
+		left_column := c.expect_column_ref()!
+		typ := c.parse_type_marker()!
+		c.expect_kind(.eqeq, "'==' in JOIN ON condition")!
+		right_column := c.expect_column_ref()!
+		if c.peek_text() in ['JOIN', 'INNER', 'LEFT'] {
+			return error('line ${line.num}: only one JOIN per query is supported')
+		}
+		if aggregates.len > 0 {
+			return error('line ${line.num}: aggregates are not supported with JOIN')
+		}
+		joins << JoinClause{
+			table:        join_table
+			kind:         kind
+			left_column:  left_column
+			typ:          typ
+			right_column: right_column
+		}
+	}
 	mut cond := ?Condition(none)
 	if c.peek_text() == 'WHERE' {
 		c.next_tok()!
@@ -609,7 +653,7 @@ fn (mut p Parser) parse_query_line(line SourceLine) !Statement {
 	if c.peek_text() == 'ORDER' {
 		c.next_tok()!
 		c.expect_word('BY')!
-		order_column := c.expect_ident()!
+		order_column := c.expect_column_ref()!
 		mut order := SortOrder.asc
 		if c.peek_text() == 'DESC' {
 			c.next_tok()!
@@ -647,6 +691,7 @@ fn (mut p Parser) parse_query_line(line SourceLine) !Statement {
 		table:      table
 		columns:    columns
 		all:        all
+		joins:      joins
 		aggregates: aggregates
 		group_by:   group_by
 		order_by:   order_by

@@ -753,3 +753,27 @@ fn test_rename_condition_column_rewrites_groups() {
 fn must_parse_query_condition(text string) Condition {
 	return parse_condition_text(text) or { panic(err.msg()) }
 }
+
+fn test_join_parses_and_prints() {
+	input := prog([
+		'DATA.QUERY users.name, pets.name FROM users JOIN pets ON users.id /i64/ == pets.owner_id/',
+		'DATA.QUERY ALL FROM users LEFT JOIN pets ON id /i64/ == pets.owner_id WHERE pets.name /str/ == "Rex"/',
+	])
+	p := must_parse(input)
+	q0 := as_query(p.statements[0])
+	assert q0.joins.len == 1
+	assert q0.joins[0].table == 'pets'
+	assert q0.joins[0].kind == JoinKind.inner
+	assert q0.joins[0].left_column == 'users.id'
+	assert q0.joins[0].right_column == 'pets.owner_id'
+	q1 := as_query(p.statements[1])
+	assert q1.joins[0].kind == JoinKind.left
+	assert program_to_vql(p) == input
+}
+
+fn test_join_errors() {
+	assert parse_err('DATA.QUERY ALL FROM users JOIN users ON id /i64/ == id/').contains('self joins')
+	assert parse_err('DATA.QUERY ALL FROM users JOIN pets ON id /i64/ == pets.owner_id JOIN pets ON id /i64/ == pets.owner_id/').contains('only one JOIN')
+	assert parse_err('DATA.QUERY COUNT ALL FROM users JOIN pets ON id /i64/ == pets.owner_id/').contains('aggregates are not supported with JOIN')
+	assert parse_err('DATA.QUERY ALL FROM users JOIN pets id /i64/ == pets.owner_id/').contains('ON')
+}

@@ -132,6 +132,23 @@ pub:
 	order  SortOrder
 }
 
+// The kind of a JOIN clause.
+pub enum JoinKind {
+	inner
+	left
+}
+
+// One JOIN clause with an equality ON condition.
+// Column references are either `name` or `table.name`.
+pub struct JoinClause {
+pub:
+	table        string
+	kind         JoinKind
+	left_column  string
+	typ          ValType
+	right_column string
+}
+
 // A DATA.QUERY instruction.
 // `all` is true when the ALL keyword selected every column.
 // Plain columns and aggregates cannot mix without GROUP BY.
@@ -141,6 +158,7 @@ pub:
 	table      string
 	columns    []string
 	all        bool
+	joins      []JoinClause
 	aggregates []Aggregate
 	group_by   []string
 	order_by   ?OrderBy

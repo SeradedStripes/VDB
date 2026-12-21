@@ -535,3 +535,47 @@ fn test_alter_end_to_end() {
 	assert out[0].rows[1][1].int_value == 30
 	lifecycle.close(mut reopened) or { panic(err.msg()) }
 }
+
+fn test_join_end_to_end() {
+	dir := fresh_dir('vdb_integration_join')
+	mut s := lifecycle.open(dir) or { panic(err.msg()) }
+	_ = lifecycle.execute_text(mut s, prog([
+		'TABLE.CREATE users/',
+		'\tid /i64//',
+		'\tname /str//',
+		'TABLE/',
+		'TABLE.CREATE pets/',
+		'\tid /i64//',
+		'\towner_id /i64//',
+		'\tname /str//',
+		'TABLE/',
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'\tname /str/ = "Ada"/',
+		'DATA/',
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 2/',
+		'\tname /str/ = "Bo"/',
+		'DATA/',
+		'DATA.INSERT INTO pets/',
+		'\tid /i64/ = 10/',
+		'\towner_id /i64/ = 1/',
+		'\tname /str/ = "Rex"/',
+		'DATA/',
+	])) or { panic(err.msg()) }
+	lifecycle.close(mut s) or { panic(err.msg()) }
+	mut reopened := lifecycle.open(dir) or { panic(err.msg()) }
+	inner := lifecycle.execute_text(mut reopened, 'DATA.QUERY users.name, pets.name FROM users JOIN pets ON users.id /i64/ == pets.owner_id/') or {
+		panic(err.msg())
+	}
+	assert inner[0].rows.len == 1
+	assert inner[0].rows[0][0].string_value == 'Ada'
+	assert inner[0].rows[0][1].string_value == 'Rex'
+	left := lifecycle.execute_text(mut reopened, 'DATA.QUERY users.name, pets.name FROM users LEFT JOIN pets ON users.id /i64/ == pets.owner_id/') or {
+		panic(err.msg())
+	}
+	assert left[0].rows.len == 2
+	assert left[0].rows[1][0].string_value == 'Bo'
+	assert left[0].rows[1][1].string_value == ''
+	lifecycle.close(mut reopened) or { panic(err.msg()) }
+}

@@ -910,3 +910,86 @@ fn test_alter_then_insert_uses_new_schema() {
 	assert out[0].rows.len == 1
 	assert out[0].rows[0].len == 4
 }
+
+fn seed_join_tables(mut db Database) {
+	_ = exec(mut db, prog([
+		'TABLE.CREATE users/',
+		'\tid /i64//',
+		'\tname /str//',
+		'TABLE/',
+		'TABLE.CREATE pets/',
+		'\tid /i64//',
+		'\towner_id /i64//',
+		'\tname /str//',
+		'TABLE/',
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 1/',
+		'\tname /str/ = "Ada"/',
+		'DATA/',
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 2/',
+		'\tname /str/ = "Bo"/',
+		'DATA/',
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 3/',
+		'\tname /str/ = "Cy"/',
+		'DATA/',
+		'DATA.INSERT INTO pets/',
+		'\tid /i64/ = 10/',
+		'\towner_id /i64/ = 1/',
+		'\tname /str/ = "Rex"/',
+		'DATA/',
+		'DATA.INSERT INTO pets/',
+		'\tid /i64/ = 11/',
+		'\towner_id /i64/ = 1/',
+		'\tname /str/ = "Tom"/',
+		'DATA/',
+		'DATA.INSERT INTO pets/',
+		'\tid /i64/ = 12/',
+		'\towner_id /i64/ = 3/',
+		'\tname /str/ = "Zed"/',
+		'DATA/',
+	]))
+}
+
+fn test_inner_join_rows() {
+	mut db := new_database()
+	seed_join_tables(mut db)
+	out := exec(mut db, 'DATA.QUERY users.name, pets.name FROM users JOIN pets ON users.id /i64/ == pets.owner_id/')
+	assert out[0].columns == ['name', 'name']
+	assert out[0].rows.len == 3
+	assert out[0].rows[0][0].string_value == 'Ada'
+	assert out[0].rows[0][1].string_value == 'Rex'
+	assert out[0].rows[1][1].string_value == 'Tom'
+	assert out[0].rows[2][0].string_value == 'Cy'
+	assert out[0].rows[2][1].string_value == 'Zed'
+}
+
+fn test_left_join_rows() {
+	mut db := new_database()
+	seed_join_tables(mut db)
+	out := exec(mut db, 'DATA.QUERY users.name, pets.name FROM users LEFT JOIN pets ON users.id /i64/ == pets.owner_id/')
+	assert out[0].rows.len == 4
+	assert out[0].rows[0][0].string_value == 'Ada'
+	assert out[0].rows[2][0].string_value == 'Bo'
+	assert out[0].rows[2][1].string_value == ''
+	assert out[0].rows[3][0].string_value == 'Cy'
+}
+
+fn test_join_with_where_and_order_and_limit() {
+	mut db := new_database()
+	seed_join_tables(mut db)
+	out := exec(mut db, 'DATA.QUERY users.name FROM users JOIN pets ON users.id /i64/ == pets.owner_id WHERE pets.name /str/ != "Tom" ORDER BY users.name DESC LIMIT 1/')
+	assert out[0].rows.len == 1
+	assert out[0].rows[0][0].string_value == 'Cy'
+}
+
+fn test_join_all_columns() {
+	mut db := new_database()
+	seed_join_tables(mut db)
+	out := exec(mut db, 'DATA.QUERY ALL FROM users JOIN pets ON users.id /i64/ == pets.owner_id/')
+	assert out[0].columns.len == 5
+	assert out[0].rows.len == 3
+	assert out[0].rows[0][0].int_value == 1
+	assert out[0].rows[0][2].int_value == 10
+}

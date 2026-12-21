@@ -208,6 +208,17 @@ Every `GROUP BY` column must be selected.
 `ORDER BY column` sorts matching rows and accepts an optional `ASC` or `DESC`.
 `ORDER BY` is not allowed with aggregates.
 `LIMIT n` keeps at most `n` result rows and requires a non-negative integer literal.
+A `JOIN` clause may follow the table: `JOIN other ON left /type/ == right` or `LEFT JOIN other ON ...`.
+An `INNER` keyword before `JOIN` is accepted and is the default.
+Only one `JOIN` per query is supported.
+Self joins are not supported.
+Column references in the select list, `ON`, `WHERE`, and `ORDER BY` may be qualified as `table.column`.
+An unqualified reference that exists in both tables is a parse-time validation error and must be qualified.
+The `ON` condition compares one typed column of the left side with one column of the joined table.
+Both `ON` columns must have the same type, and the typed operand must match it.
+`LEFT JOIN` emits the left row with typed zero values for unmatched right columns.
+Join result column names are the unqualified column names in select order.
+Aggregates are not supported with `JOIN`.
 Clauses must appear in the order `WHERE`, `GROUP BY`, `ORDER BY`, `LIMIT`.
 Aggregate results without `GROUP BY` always return exactly one row.
 An empty input yields `COUNT` 0, `SUM` 0, `AVG` 0, and the typed zero for `MIN` and `MAX`.
@@ -221,6 +232,7 @@ DATA.QUERY name, age FROM users WHERE age /i64/ >= 18/
 DATA.QUERY COUNT ALL FROM users WHERE active /bool/ == true/
 DATA.QUERY active, COUNT ALL, SUM age FROM users GROUP BY active/
 DATA.QUERY name FROM users ORDER BY age DESC LIMIT 10/
+DATA.QUERY users.name, pets.name FROM users JOIN pets ON users.id /i64/ == pets.owner_id/
 ```
 
 ## DATA.UPDATE
@@ -366,7 +378,8 @@ table_drop     := 'TABLE.DROP' ident 'CONFIRM' '/'
 table_alter    := 'TABLE.ALTER' ident ('ADD' 'COLUMN' column_def | 'DROP' 'COLUMN' ident | 'RENAME' 'COLUMN' ident 'TO' ident) '/'
 data_insert    := 'DATA.INSERT' 'INTO' ident '/' typed_assign_line+ 'DATA' '/'
 typed_assign_line := ident '/' type '/' '=' literal '/'
-data_query     := 'DATA.QUERY' select 'FROM' ident where_opt group_opt order_opt limit_opt '/'
+data_query     := 'DATA.QUERY' select 'FROM' ident join_opt where_opt group_opt order_opt limit_opt '/'
+join_opt       := ('JOIN' | 'INNER' 'JOIN' | 'LEFT' 'JOIN') ident 'ON' ident '/' type '/' '==' ident | empty
 select         := 'ALL' | select_item (',' select_item)*
 select_item    := ident | agg
 agg            := ('COUNT' 'ALL' | ('COUNT' | 'SUM' | 'MIN' | 'MAX' | 'AVG') ident)

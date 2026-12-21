@@ -791,7 +791,204 @@ fn compare_sortable_group(a &SortableGroup, b &SortableGroup) int {
 	return 0
 }
 
+fn split_ref(ref string) (string, string) {
+	dot := ref.index('.') or { return '', ref }
+	return ref[..dot], ref[dot + 1..]
+}
+
+fn ref_column_index(ref string, table_name string, schema []vql.ColumnDef) int {
+	table, name := split_ref(ref)
+	if table.len > 0 && table != table_name {
+		return -1
+	}
+	return column_index(schema, name)
+}
+
+fn resolve_combined_index(ref string, base_name string, base []vql.ColumnDef, join_name string, join []vql.ColumnDef) int {
+	idx := ref_column_index(ref, base_name, base)
+	if idx >= 0 {
+		return idx
+	}
+	join_idx := ref_column_index(ref, join_name, join)
+	if join_idx >= 0 {
+		return base.len + join_idx
+	}
+	return -1
+}
+
+fn eval_join_comparison(cmp vql.Comparison, base_name string, base []vql.ColumnDef, join_name string, join []vql.ColumnDef, row []types.Value) !bool {
+	if row.len != base.len + join.len {
+		return error('row width mismatch in joined table ${base_name}')
+	}
+	mut idx := ref_column_index(cmp.column, base_name, base)
+	mut offset := 0
+	mut schema := base.clone()
+	if idx < 0 {
+		idx = ref_column_index(cmp.column, join_name, join)
+		offset = base.len
+		schema = join.clone()
+	}
+	if idx < 0 {
+		return error('unknown column ${cmp.column}')
+	}
+	col := schema[idx]
+	if cmp.typ != col.typ {
+		return error('type mismatch for column ${col.name}: expected ${syntax_type_name(col.typ)}, found ${syntax_type_name(cmp.typ)}')
+	}
+	operand := literal_to_value(cmp.value)
+	return compare_values(row[offset + idx], operand, cmp.op)
+}
+
+fn eval_join_condition(cond vql.Condition, base_name string, base []vql.ColumnDef, join_name string, join []vql.ColumnDef, row []types.Value) !bool {
+	mut results := []bool{}
+	for node in cond.nodes {
+		if node is vql.Comparison {
+			results << eval_join_comparison(node, base_name, base, join_name, join, row)!
+		} else if node is vql.GroupCondition {
+			results << eval_join_condition(node.cond, base_name, base, join_name, join, row)!
+		}
+	}
+	mut result := results[0]
+	for idx, join_op in cond.joins {
+		rhs := results[idx + 1]
+		if join_op == vql.LogicOp.and_op {
+			result = result && rhs
+		} else {
+			result = result || rhs
+		}
+	}
+	return result
+}
+
+fn execute_join_query(stmt vql.Query, db Database, mut outcomes []QueryResult) ! {
+	base := get_table(db, stmt.table)!
+	join := stmt.joins[0]
+	joined := get_table(db, join.table)!
+	left_idx := ref_column_index(join.left_column, stmt.table, base.columns)
+	if left_idx < 0 {
+		return error('unknown column ${join.left_column} in table ${stmt.table}')
+	}
+	right_idx := ref_column_index(join.right_column, join.table, joined.columns)
+	if right_idx < 0 {
+		return error('unknown column ${join.right_column} in table ${join.table}')
+	}
+	mut resolved := []string{}
+	mut select_idxs := []int{}
+	if stmt.all {
+		for ci := 0; ci < base.columns.len; ci++ {
+			resolved << base.columns[ci].name
+			select_idxs << ci
+		}
+		for ci := 0; ci < joined.columns.len; ci++ {
+			resolved << joined.columns[ci].name
+			select_idxs << base.columns.len + ci
+		}
+	} else {
+		for ref in stmt.columns {
+			idx := resolve_combined_index(ref, stmt.table, base.columns, join.table, joined.columns)
+			if idx < 0 {
+				return error('unknown column ${ref}')
+			}
+			_, name := split_ref(ref)
+			resolved << name
+			select_idxs << idx
+		}
+	}
+	mut buckets := map[string][][]types.Value{}
+	mut right_cursor := joined.row_store.cursor()
+	for {
+		has_more, located_row := right_cursor.next()!
+		if !has_more {
+			break
+		}
+		key := types.encode(located_row.values[right_idx])
+		mut bucket := buckets[key] or { [][]types.Value{} }
+		bucket << located_row.values
+		buckets[key] = bucket.clone()
+	}
+	mut zero_right := []types.Value{}
+	for col in joined.columns {
+		zero_right << zero_value(col.typ)
+	}
+	mut matched := [][]types.Value{}
+	mut left_cursor := base.row_store.cursor()
+	for {
+		has_more, left_row := left_cursor.next()!
+		if !has_more {
+			break
+		}
+		key := types.encode(left_row.values[left_idx])
+		rights := buckets[key] or { [][]types.Value{} }
+		if rights.len == 0 {
+			if join.kind == vql.JoinKind.left {
+				mut combined_row := left_row.values.clone()
+				combined_row << zero_right
+				mut include := true
+				if cond := stmt.cond {
+					include = eval_join_condition(cond, stmt.table, base.columns, join.table, joined.columns, combined_row)!
+				}
+				if include {
+					matched << combined_row
+				}
+			}
+			continue
+		}
+		for right_row in rights {
+			mut combined_row := left_row.values.clone()
+			combined_row << right_row
+			mut include := true
+			if cond := stmt.cond {
+				include = eval_join_condition(cond, stmt.table, base.columns, join.table, joined.columns, combined_row)!
+			}
+			if include {
+				matched << combined_row
+			}
+		}
+	}
+	if order := stmt.order_by {
+		order_idx := resolve_combined_index(order.column, stmt.table, base.columns, join.table, joined.columns)
+		if order_idx < 0 {
+			return error('unknown column ${order.column}')
+		}
+		desc := order.order == vql.SortOrder.desc
+		mut sortable := []SortableRow{}
+		for row in matched {
+			sortable << SortableRow{
+				sort_value: row[order_idx]
+				desc:       desc
+				values:     row
+			}
+		}
+		sortable.sort_with_compare(compare_sortable)
+		mut ordered := [][]types.Value{}
+		for item in sortable {
+			ordered << item.values
+		}
+		matched = ordered.clone()
+	}
+	if limit := stmt.limit {
+		if matched.len > limit {
+			matched = matched[..limit].clone()
+		}
+	}
+	mut out_rows := [][]types.Value{}
+	for row in matched {
+		mut projected := []types.Value{}
+		for idx in select_idxs {
+			projected << row[idx]
+		}
+		out_rows << projected
+	}
+	outcomes << QueryResult{
+		columns: resolved
+		rows:    out_rows
+	}
+}
+
 fn execute_query(stmt vql.Query, db Database, mut outcomes []QueryResult) ! {
+	if stmt.joins.len > 0 {
+		return execute_join_query(stmt, db, mut outcomes)
+	}
 	table := get_table(db, stmt.table)!
 	mut resolved := []string{}
 	if stmt.all {

@@ -154,6 +154,14 @@ fn statement_lines(stmt Statement, indent int) []string {
 			items << name
 		}
 		mut line := '${prefix}DATA.QUERY ${items.join(', ')} FROM ${stmt.table}'
+		for join in stmt.joins {
+			if join.kind == JoinKind.left {
+				line += ' LEFT JOIN ${join.table}'
+			} else {
+				line += ' JOIN ${join.table}'
+			}
+			line += ' ON ${join.left_column} /${syntax_type_name(join.typ)}/ == ${join.right_column}'
+		}
 		if cond := stmt.cond {
 			line += ' WHERE ${condition_text(cond)}'
 		}

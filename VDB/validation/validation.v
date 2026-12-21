@@ -80,6 +80,71 @@ fn validate_assignments(assignments []vql.TypedAssign, schema []vql.ColumnDef, t
 	}
 }
 
+fn split_ref(ref string) (string, string) {
+	dot := ref.index('.') or { return '', ref }
+	return ref[..dot], ref[dot + 1..]
+}
+
+fn resolve_join_ref(ref string, base_name string, base []vql.ColumnDef, join_name string, join []vql.ColumnDef) !vql.ColumnDef {
+	table, name := split_ref(ref)
+	if table.len > 0 {
+		if table == base_name {
+			return find_column(base, name) or {
+				return error('unknown column ${name} in table ${base_name}')
+			}
+		}
+		if table == join_name {
+			return find_column(join, name) or {
+				return error('unknown column ${name} in table ${join_name}')
+			}
+		}
+		return error('unknown table ${table} in column reference ${ref}')
+	}
+	base_col := find_column(base, name)
+	join_col := find_column(join, name)
+	if base_col != none && join_col != none {
+		return error('ambiguous column ${name}, qualify it with a table name')
+	}
+	if col := base_col {
+		return col
+	}
+	if col := join_col {
+		return col
+	}
+	return error('unknown column ${name}')
+}
+
+fn resolve_side_ref(ref string, table_name string, schema []vql.ColumnDef) !vql.ColumnDef {
+	table, name := split_ref(ref)
+	if table.len > 0 && table != table_name {
+		return error('column ${ref} is not in table ${table_name}')
+	}
+	return find_column(schema, name) or {
+		return error('unknown column ${name} in table ${table_name}')
+	}
+}
+
+fn validate_ordered_operator(col vql.ColumnDef, op vql.CmpOp) ! {
+	is_ordered_type := col.typ == vql.ValType.int || col.typ == vql.ValType.float
+	if !is_ordered_type && op != vql.CmpOp.eq && op != vql.CmpOp.ne {
+		return error('invalid operator ${op_symbol(op)} for ${type_name(col.typ)} column ${col.name}')
+	}
+}
+
+fn validate_join_condition(cond vql.Condition, base_name string, base []vql.ColumnDef, join_name string, join []vql.ColumnDef) ! {
+	for node in cond.nodes {
+		if node is vql.Comparison {
+			col := resolve_join_ref(node.column, base_name, base, join_name, join)!
+			if node.typ != col.typ {
+				return error('type mismatch for column ${col.name}: expected ${type_name(col.typ)}, found ${type_name(node.typ)}')
+			}
+			validate_ordered_operator(col, node.op)!
+		} else if node is vql.GroupCondition {
+			validate_join_condition(node.cond, base_name, base, join_name, join)!
+		}
+	}
+}
+
 fn validate_comparison(cmp vql.Comparison, schema []vql.ColumnDef, table string) ! {
 	col := find_column(schema, cmp.column) or {
 		return error('unknown column ${cmp.column} in table ${table}')
@@ -150,6 +215,30 @@ fn validate_statement(stmt vql.Statement, mut catalog map[string][]vql.ColumnDef
 	}
 	if stmt is vql.Query {
 		schema := require_table(catalog, stmt.table)!
+		if stmt.joins.len > 0 {
+			join := stmt.joins[0]
+			join_schema := require_table(catalog, join.table)!
+			left_col := resolve_side_ref(join.left_column, stmt.table, schema)!
+			right_col := resolve_side_ref(join.right_column, join.table, join_schema)!
+			if left_col.typ != right_col.typ {
+				return error('JOIN ON type mismatch: ${left_col.name} is ${type_name(left_col.typ)} but ${right_col.name} is ${type_name(right_col.typ)}')
+			}
+			if join.typ != left_col.typ {
+				return error('type mismatch in JOIN ON: expected ${type_name(left_col.typ)}, found ${type_name(join.typ)}')
+			}
+			if !stmt.all {
+				for col_name in stmt.columns {
+					_ := resolve_join_ref(col_name, stmt.table, schema, join.table, join_schema)!
+				}
+			}
+			if order := stmt.order_by {
+				_ := resolve_join_ref(order.column, stmt.table, schema, join.table, join_schema)!
+			}
+			if cond := stmt.cond {
+				validate_join_condition(cond, stmt.table, schema, join.table, join_schema)!
+			}
+			return
+		}
 		if !stmt.all {
 			for col_name in stmt.columns {
 				find_column(schema, col_name) or {
