@@ -1,5 +1,6 @@
 module wal
 
+import compression
 import concurrency
 import os
 import vdb
@@ -16,6 +17,7 @@ const record_header_len = 12
 pub struct ReadResult {
 pub:
 	payloads    []string
+	stored_lens []int
 	valid_bytes int
 	total_bytes int
 }
@@ -62,7 +64,7 @@ fn fnv1a64(data []u8) u64 {
 // The file is opened in append mode with synchronous writes before returning.
 pub fn append(dir string, payload string) ! {
 	os.mkdir_all(dir, mode: 0o700)!
-	payload_bytes := payload.bytes()
+	payload_bytes := compression.compress(payload.bytes())!
 	mut buf := []u8{}
 	append_u32_le(mut buf, u32(payload_bytes.len))
 	append_u64_le(mut buf, fnv1a64(payload_bytes))
@@ -80,6 +82,7 @@ pub fn read_records(dir string) !ReadResult {
 	tail := read_tail(dir, 0)!
 	return ReadResult{
 		payloads:    tail.payloads
+		stored_lens: tail.stored_lens
 		valid_bytes: tail.valid_end
 		total_bytes: tail.total
 	}
@@ -88,9 +91,10 @@ pub fn read_records(dir string) !ReadResult {
 // The records read from a WAL offset to the end of the valid prefix.
 pub struct TailResult {
 pub:
-	payloads  []string
-	valid_end int
-	total     int
+	payloads    []string
+	stored_lens []int
+	valid_end   int
+	total       int
 }
 
 // Reads WAL records starting at a byte offset.
@@ -103,9 +107,10 @@ pub fn read_tail(dir string, offset int) !TailResult {
 			return error('wal cursor ${offset} is beyond the end of the wal')
 		}
 		return TailResult{
-			payloads:  []string{}
-			valid_end: 0
-			total:     0
+			payloads:    []string{}
+			stored_lens: []int{}
+			valid_end:   0
+			total:       0
 		}
 	}
 	data := os.read_bytes(path)!
@@ -113,6 +118,7 @@ pub fn read_tail(dir string, offset int) !TailResult {
 		return error('wal cursor ${offset} is beyond the end of the wal')
 	}
 	mut payloads := []string{}
+	mut stored_lens := []int{}
 	mut pos := offset
 	for pos < data.len {
 		if data.len - pos < record_header_len {
@@ -128,21 +134,23 @@ pub fn read_tail(dir string, offset int) !TailResult {
 		if fnv1a64(payload_bytes) != stored_checksum {
 			break
 		}
-		payloads << payload_bytes.bytestr()
+		payloads << compression.decompress_if_compressed(payload_bytes)!.bytestr()
+		stored_lens << int(payload_len)
 		pos = start + int(payload_len)
 	}
 	return TailResult{
-		payloads:  payloads
-		valid_end: pos
-		total:     data.len
+		payloads:    payloads
+		stored_lens: stored_lens
+		valid_end:   pos
+		total:       data.len
 	}
 }
 
 // Returns the byte offset just after the first n records.
 pub fn (r ReadResult) offset_after(n int) int {
 	mut offset := 0
-	for i := 0; i < n && i < r.payloads.len; i++ {
-		offset += record_header_len + r.payloads[i].len
+	for i := 0; i < n && i < r.stored_lens.len; i++ {
+		offset += record_header_len + r.stored_lens[i]
 	}
 	return offset
 }
@@ -162,12 +170,12 @@ pub fn read_batch(dir string, offset int, max_records int, max_bytes int) !Batch
 	mut payloads := []string{}
 	mut end := offset
 	mut total_bytes := 0
-	for payload in tail.payloads {
+	for idx, payload in tail.payloads {
 		if payloads.len >= max_records || total_bytes + payload.len > max_bytes {
 			break
 		}
 		total_bytes += payload.len
-		end += record_header_len + payload.len
+		end += record_header_len + tail.stored_lens[idx]
 		payloads << payload
 	}
 	return BatchResult{

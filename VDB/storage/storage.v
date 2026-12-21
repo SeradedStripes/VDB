@@ -1,5 +1,6 @@
 module storage
 
+import compression
 import indexing
 import os
 import planner
@@ -12,7 +13,7 @@ pub const snapshot_filename = vdb.snapshot_filename
 
 const snapshot_tmp_filename = vdb.snapshot_tmp_filename
 const snapshot_magic = 'VDBS'
-const snapshot_version = u32(2)
+const snapshot_version = u32(3)
 const snapshot_header_len = 32
 
 // A loaded snapshot plus the WAL record count it already reflects.
@@ -481,7 +482,7 @@ fn parse_payload(payload string, dir string) !planner.Database {
 // A crash during the write leaves the previous snapshot intact.
 pub fn save(db planner.Database, dir string, wal_records_applied int) ! {
 	payload := serialize(db)!
-	payload_bytes := payload.bytes()
+	payload_bytes := compression.compress(payload.bytes())!
 	mut logical := []u8{}
 	for b in snapshot_magic.bytes() {
 		logical << b
@@ -563,7 +564,8 @@ pub fn load_with_info(dir string) !LoadResult {
 	if fnv1a64(payload_bytes) != stored_checksum {
 		return error('corrupt snapshot: checksum mismatch')
 	}
-	mut db := parse_payload(payload_bytes.bytestr(), dir)!
+	restored := compression.decompress(payload_bytes)!
+	mut db := parse_payload(restored.bytestr(), dir)!
 	db.dir = dir
 	stats := cache.stats()
 	return LoadResult{

@@ -9,6 +9,7 @@ fn fresh_dir(name string) string {
 }
 
 fn append_raw(dir string, bytes []u8) {
+	os.mkdir_all(dir, mode: 0o700) or { panic(err.msg()) }
 	mut f := os.open_file(os.join_path(dir, wal_filename), 'a') or { panic(err.msg()) }
 	f.write(bytes) or { panic(err.msg()) }
 	f.flush()
@@ -90,4 +91,29 @@ fn test_wal_permissions() {
 	assert (dir_stat.mode & 0o777) == 0o700
 	file_stat := os.stat(os.join_path(dir, wal_filename)) or { panic(err.msg()) }
 	assert (file_stat.mode & 0o777) == 0o600
+}
+
+fn test_appended_records_are_compressed() {
+	dir := fresh_dir('vdb_wal_compressed')
+	append(dir, 'TABLE.DESCRIBE users/') or { panic(err.msg()) }
+	data := os.read_bytes(os.join_path(dir, wal_filename)) or { panic(err.msg()) }
+	// The first record frame is a 12 byte header followed by the stored payload.
+	assert data[12..16].bytestr() == 'VZC1'
+	result := read_records(dir) or { panic(err.msg()) }
+	assert result.payloads[0] == 'TABLE.DESCRIBE users/'
+	assert result.stored_lens[0] == data.len - 12
+	assert result.offset_after(1) == data.len
+}
+
+fn test_legacy_uncompressed_record_still_reads() {
+	dir := fresh_dir('vdb_wal_legacy')
+	legacy_payload := 'TABLE.DESCRIBE users/'
+	mut raw := []u8{}
+	append_u32_le(mut raw, u32(legacy_payload.len))
+	append_u64_le(mut raw, fnv1a64(legacy_payload.bytes()))
+	raw << legacy_payload.bytes()
+	append_raw(dir, raw)
+	result := read_records(dir) or { panic(err.msg()) }
+	assert result.payloads.len == 1
+	assert result.payloads[0] == legacy_payload
 }

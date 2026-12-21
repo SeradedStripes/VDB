@@ -199,7 +199,7 @@ fn test_multipage_snapshot_roundtrip() {
 		'\tname /str//',
 		'TABLE/',
 	]
-	for i := 1; i <= 200; i++ {
+	for i := 1; i <= 600; i++ {
 		lines << [
 			'DATA.INSERT INTO items/',
 			'\tid /i64/ = ${i}/',
@@ -217,8 +217,8 @@ fn test_multipage_snapshot_roundtrip() {
 	assert info.page_misses >= 2
 	table := info.db.tables['items'] or { panic('items table missing') }
 	located := planner.located_rows(table) or { panic(err.msg()) }
-	assert located.len == 200
-	assert located[199].values[1].string_value == 'item-200-with-a-fairly-long-name'
+	assert located.len == 600
+	assert located[599].values[1].string_value == 'item-600-with-a-fairly-long-name'
 }
 
 fn test_alter_schema_persists() {
@@ -257,4 +257,15 @@ fn test_applied_records_reads_header_only() {
 	assert applied_records(dir) or { -1 } == 0
 	seeded_db(dir)
 	assert applied_records(dir) or { -1 } == 2
+}
+
+fn test_snapshot_payload_is_compressed() {
+	dir := fresh_dir('vdb_storage_compressed')
+	seeded_db(dir)
+	path := os.join_path(dir, snapshot_filename)
+	data := os.read_bytes(path) or { panic(err.msg()) }
+	payload_start := memory.page_header_len + 32
+	assert data[payload_start..payload_start + 4].bytestr() == 'VZC1'
+	info := load_with_info(dir) or { panic(err.msg()) }
+	assert info.db.tables.len == 1
 }
