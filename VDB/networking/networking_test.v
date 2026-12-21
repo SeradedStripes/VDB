@@ -673,3 +673,36 @@ fn test_healthcheck_against_server() {
 	assert got == true
 	close(mut server) or { panic(err.msg()) }
 }
+
+fn test_events_emitted_for_activity() {
+	dir := fresh_dir('vdb_networking_events')
+	mut server := new_server('127.0.0.1:0', dir, 'test-password-16') or { panic(err.msg()) }
+	done := chan bool{}
+	go run_server(mut &server, done)
+	for server.port == 0 {
+		time.sleep(10 * time.millisecond)
+	}
+	mut client := net.dial_tcp('127.0.0.1:${server.port}') or { panic(err.msg()) }
+	client.set_read_timeout(5 * time.second)
+	client.write(auth_frame('wrong-password-16')) or { panic(err.msg()) }
+	_ = protocol.decode_response(read_one_frame(mut client)) or { panic(err.msg()) }
+	client.write(auth_frame('test-password-16')) or { panic(err.msg()) }
+	_ = protocol.decode_response(read_one_frame(mut client)) or { panic(err.msg()) }
+	client.write(protocol.encode_frame('TX.BEGIN')) or { panic(err.msg()) }
+	_ = protocol.decode_response(read_one_frame(mut client)) or { panic(err.msg()) }
+	client.write(protocol.encode_frame('TX.ROLLBACK')) or { panic(err.msg()) }
+	_ = protocol.decode_response(read_one_frame(mut client)) or { panic(err.msg()) }
+	client.close() or { panic(err.msg()) }
+	got := <-done
+	assert got == true
+	assert server.events.count(.connection_opened) == 1
+	assert server.events.count(.connection_closed) == 1
+	assert server.events.count(.auth_failed) == 1
+	assert server.events.count(.auth_succeeded) == 1
+	assert server.events.count(.transaction_begun) == 1
+	assert server.events.count(.transaction_rolled_back) == 1
+	assert server.events.count(.server_started) == 1
+	recent := server.events.recent(100)
+	assert recent.len >= 7
+	close(mut server) or { panic(err.msg()) }
+}

@@ -2,6 +2,7 @@ module main
 
 import concurrency
 import config
+import events
 import lifecycle
 import logging
 import maintenance
@@ -106,6 +107,7 @@ fn main() {
 		boot_log.error('startup error', logging.str_field('error', err.msg()))
 		exit(1)
 	}
+	server.events.subscribe(events.Subscriber(events.new_log_subscriber(boot_log.child('events'))))
 	server.password = cfg.password
 	if cfg.password_hash.len > 0 {
 		server.password_hash = cfg.password_hash

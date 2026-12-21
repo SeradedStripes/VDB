@@ -1,6 +1,7 @@
 module networking
 
 import diagnostics
+import events
 import lifecycle
 import logging
 import maintenance
@@ -30,6 +31,7 @@ pub mut:
 	pending_addr       string
 	pending_port       int
 	active_connections &stdatomic.AtomicVal[int] = unsafe { nil }
+	events             &events.Dispatcher        = unsafe { nil }
 	password           string
 	password_hash      string
 	policy             maintenance.CheckpointPolicy
@@ -74,6 +76,7 @@ pub fn new_server_from_session(addr string, session lifecycle.Session, policy ma
 		listen_fd:          stdatomic.new_atomic(-1)
 		restart_flag:       stdatomic.new_atomic(0)
 		active_connections: stdatomic.new_atomic(0)
+		events:             events.new_dispatcher(1000)
 		logger:             logger
 	}
 }
@@ -96,6 +99,7 @@ pub fn new_server_full(addr string, dir string, password string, policy maintena
 		listen_fd:          stdatomic.new_atomic(-1)
 		restart_flag:       stdatomic.new_atomic(0)
 		active_connections: stdatomic.new_atomic(0)
+		events:             events.new_dispatcher(1000)
 		logger:             logger
 	}
 }
@@ -351,6 +355,7 @@ fn (mut s Server) handle_request(text string) string {
 	}
 	start := time.now()
 	outcomes := lifecycle.execute_text(mut s.session, text) or {
+		s.events.emit(.request_failed, err.msg(), 0)
 		s.record_request(text, true, elapsed_us(start))
 		s.logger.warn('request failed', logging.str_field('error', err.msg()))
 		return protocol.encode_error(err.msg())
@@ -362,6 +367,7 @@ fn (mut s Server) handle_request(text string) string {
 		false
 	}
 	if compacted {
+		s.events.emit(.wal_compacted, s.session.dir, 0)
 		s.metrics.inc_counter('compactions_total', 1)
 		s.logger.info('wal compacted', logging.str_field('dir', s.session.dir))
 	}
@@ -402,6 +408,7 @@ fn (mut s Server) handle_connection(conn &net.TcpConn) ! {
 			if trimmed.starts_with('HELLO') {
 				version_text := trimmed[5..].trim_space()
 				if version_text != '${vdb.protocol_version}' {
+					s.events.emit(.protocol_mismatch, 'client version ${version_text}', vdb.protocol_version)
 					s.metrics.inc_counter('protocol_mismatch_total', 1)
 					response = protocol.encode_error('unsupported protocol version ${version_text}, server speaks ${vdb.protocol_version}')
 				} else {
@@ -418,11 +425,13 @@ fn (mut s Server) handle_connection(conn &net.TcpConn) ! {
 					provided := payload[5..]
 					if s.password_matches(provided) {
 						authed = true
+						s.events.emit(.auth_succeeded, '', 0)
 						s.metrics.inc_counter('auth_success_total', 1)
 						s.logger.info('client authenticated')
 						response = protocol.encode_success([]planner.QueryResult{})
 					} else {
 						failed_attempts++
+						s.events.emit(.auth_failed, 'authentication failed', failed_attempts)
 						s.metrics.inc_counter('auth_failures_total', 1)
 						s.logger.warn('authentication failed')
 						if failed_attempts >= max_auth_attempts {
@@ -434,6 +443,7 @@ fn (mut s Server) handle_connection(conn &net.TcpConn) ! {
 						response = protocol.encode_error('authentication failed')
 					}
 				} else {
+					s.events.emit(.auth_required, '', 0)
 					s.metrics.inc_counter('auth_required_total', 1)
 					s.logger.warn('request rejected before authentication')
 					response = protocol.encode_error('authentication required')
@@ -458,6 +468,7 @@ fn (mut s Server) handle_connection(conn &net.TcpConn) ! {
 						response = protocol.encode_error(snap_err)
 					} else {
 						txn = transactions.begin_owned(snap)
+						s.events.emit(.transaction_begun, '', 0)
 						s.metrics.inc_counter('tx_begins_total', 1)
 						s.logger.info('transaction begun')
 						response = protocol.encode_success([]planner.QueryResult{})
@@ -473,11 +484,13 @@ fn (mut s Server) handle_connection(conn &net.TcpConn) ! {
 					}
 					if apply_err.len > 0 {
 						if apply_err.contains('transaction conflict') {
+							s.events.emit(.transaction_conflicted, apply_err, 0)
 							s.metrics.inc_counter('tx_conflicts_total', 1)
 						}
 						s.logger.warn('transaction commit failed', logging.str_field('error', apply_err))
 						response = protocol.encode_error(apply_err)
 					} else {
+						s.events.emit(.transaction_committed, '', 0)
 						s.metrics.inc_counter('tx_commits_total', 1)
 						s.logger.info('transaction committed')
 						response = protocol.encode_success([]planner.QueryResult{})
@@ -488,6 +501,7 @@ fn (mut s Server) handle_connection(conn &net.TcpConn) ! {
 					response = protocol.encode_error('no active transaction')
 				} else {
 					transactions.rollback(mut txn)
+					s.events.emit(.transaction_rolled_back, '', 0)
 					s.metrics.inc_counter('tx_rollbacks_total', 1)
 					s.logger.info('transaction rolled back')
 					response = protocol.encode_success([]planner.QueryResult{})
@@ -503,15 +517,19 @@ fn (mut s Server) handle_connection(conn &net.TcpConn) ! {
 }
 
 fn connection_worker(s &Server, conn &net.TcpConn, done chan bool) {
+	s.events.emit(.connection_opened, '', 0)
 	s.handle_connection(conn) or {}
 	conn.close() or {}
+	s.events.emit(.connection_closed, '', 0)
 	s.active_connections.sub(1)
 	done <- true
 }
 
 fn connection_worker_detached(s &Server, conn &net.TcpConn) {
+	s.events.emit(.connection_opened, '', 0)
 	s.handle_connection(conn) or {}
 	conn.close() or {}
+	s.events.emit(.connection_closed, '', 0)
 	s.active_connections.sub(1)
 }
 
@@ -529,6 +547,7 @@ pub fn (mut s Server) serve(max_connections int) ! {
 	port := addr.port()!
 	s.port = int(port)
 	s.listen_fd.store(listener.sock.handle)
+	s.events.emit(.server_started, s.addr, i64(s.port))
 	done := chan bool{cap: max_connections}
 	for ci := 0; ci < max_connections; ci++ {
 		if s.stop_flag.load() == 1 {
@@ -546,6 +565,7 @@ pub fn (mut s Server) serve(max_connections int) ! {
 	if !stopped {
 		listener.close() or {}
 	}
+	s.events.emit(.server_stopped, '', 0)
 }
 
 // Serves connections until the listener is closed or an accept error occurs.
@@ -559,6 +579,7 @@ pub fn (mut s Server) serve_forever() ! {
 	s.port = int(port)
 	s.listen_fd.store(listener.sock.handle)
 	s.logger.info('listening', logging.str_field('addr', s.addr), logging.int_field('port', s.port))
+	s.events.emit(.server_started, s.addr, i64(s.port))
 	for {
 		if s.restart_flag.load() == 1 {
 			pending := s.pending_listener
@@ -589,6 +610,7 @@ pub fn (mut s Server) serve_forever() ! {
 	if !stopped {
 		listener.close() or {}
 	}
+	s.events.emit(.server_stopped, '', 0)
 	s.logger.info('server stopped', logging.bool_field('stopped', stopped))
 }
 
