@@ -579,3 +579,31 @@ pub fn load(dir string) !planner.Database {
 	info := load_with_info(dir)!
 	return info.db
 }
+
+// Reads only the WAL record count reflected by the snapshot header.
+// A missing snapshot reflects zero records.
+// This avoids loading the whole snapshot when only the count is needed.
+pub fn applied_records(dir string) !int {
+	path := os.join_path(dir, snapshot_filename)
+	if !os.exists(path) {
+		return 0
+	}
+	mut cache := new_page_cache(path, 1)
+	header := cache.get(0)!
+	if header.len < snapshot_header_len {
+		return error('corrupt snapshot: truncated header')
+	}
+	for i := 0; i < 4; i++ {
+		if header[i] != snapshot_magic.bytes()[i] {
+			return error('corrupt snapshot: bad magic')
+		}
+	}
+	if read_u32_le(header, 4) != snapshot_version {
+		return error('corrupt snapshot: unsupported version')
+	}
+	applied := read_u64_le(header, 8)
+	if applied > u64(1000000000) {
+		return error('corrupt snapshot: invalid WAL record count')
+	}
+	return int(applied)
+}

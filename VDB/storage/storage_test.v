@@ -251,3 +251,10 @@ fn test_snapshot_permissions() {
 	file_stat := os.stat(os.join_path(dir, snapshot_filename)) or { panic(err.msg()) }
 	assert (file_stat.mode & 0o777) == 0o600
 }
+
+fn test_applied_records_reads_header_only() {
+	dir := fresh_dir('vdb_storage_applied')
+	assert applied_records(dir) or { -1 } == 0
+	seeded_db(dir)
+	assert applied_records(dir) or { -1 } == 2
+}

@@ -138,6 +138,45 @@ pub fn read_tail(dir string, offset int) !TailResult {
 	}
 }
 
+// Returns the byte offset just after the first n records.
+pub fn (r ReadResult) offset_after(n int) int {
+	mut offset := 0
+	for i := 0; i < n && i < r.payloads.len; i++ {
+		offset += record_header_len + r.payloads[i].len
+	}
+	return offset
+}
+
+// A batch of WAL records read from an offset.
+pub struct BatchResult {
+pub:
+	payloads []string
+	start    int
+	end      int
+}
+
+// Reads at most max_records records and max_bytes payload bytes starting at offset.
+// The end offset covers exactly the returned records.
+pub fn read_batch(dir string, offset int, max_records int, max_bytes int) !BatchResult {
+	tail := read_tail(dir, offset)!
+	mut payloads := []string{}
+	mut end := offset
+	mut total_bytes := 0
+	for payload in tail.payloads {
+		if payloads.len >= max_records || total_bytes + payload.len > max_bytes {
+			break
+		}
+		total_bytes += payload.len
+		end += record_header_len + payload.len
+		payloads << payload
+	}
+	return BatchResult{
+		payloads: payloads
+		start:    offset
+		end:      end
+	}
+}
+
 // Acquires the exclusive multi-writer lock over the shared WAL.
 // The lock waits up to one minute.
 pub fn lock(dir string) !&concurrency.FileGuard {

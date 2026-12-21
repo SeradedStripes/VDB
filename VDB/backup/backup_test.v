@@ -3,6 +3,7 @@ module backup
 import os
 import planner
 import recovery
+import vdb
 import vql
 
 fn fresh_dir(name string) string {
@@ -100,4 +101,22 @@ fn test_missing_backup_errors() {
 		return
 	}
 	assert false
+}
+
+fn test_create_from_snapshot_restores() {
+	dir := fresh_dir('vdb_backup_from_snapshot_source')
+	db := seeded_db('users', 'Ada')
+	recovery.checkpoint(db, dir, 0) or { panic(err.msg()) }
+	snapshot := os.read_bytes(os.join_path(dir, vdb.snapshot_filename)) or { panic(err.msg()) }
+	artifact := os.join_path(os.temp_dir(), 'vdb_backup_test_from_snapshot.vdbbak')
+	os.rm(artifact) or {}
+	info := create_from_snapshot(snapshot, 0, artifact) or { panic(err.msg()) }
+	assert info.size_bytes == snapshot.len + backup_header_len
+	verified := verify(artifact) or { panic(err.msg()) }
+	assert verified.checksum == info.checksum
+	target := fresh_dir('vdb_backup_from_snapshot_target')
+	restore(artifact, target) or { panic(err.msg()) }
+	names := query_names(target, 'users')
+	assert names.len == 1
+	assert names[0] == 'Ada'
 }

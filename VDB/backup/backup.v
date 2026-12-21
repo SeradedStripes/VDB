@@ -143,6 +143,36 @@ pub fn create(db planner.Database, dir string, wal_records int, backup_path stri
 	}
 }
 
+// Writes a backup artifact around snapshot bytes that were received from elsewhere.
+// The artifact is verifiable and restorable exactly like a local backup.
+pub fn create_from_snapshot(snapshot_bytes []u8, wal_records_applied int, backup_path string) !BackupInfo {
+	mut buf := []u8{}
+	for b in backup_magic.bytes() {
+		buf << b
+	}
+	append_u32_le(mut buf, backup_version)
+	created := time.now().unix_micro()
+	append_i64_le(mut buf, created)
+	append_u64_le(mut buf, u64(wal_records_applied))
+	append_u64_le(mut buf, u64(snapshot_bytes.len))
+	checksum := fnv1a64(snapshot_bytes)
+	append_u64_le(mut buf, checksum)
+	buf << snapshot_bytes
+	tmp_path := backup_path + '.tmp'
+	mut f := os.open_file(tmp_path, 'ws', 0o600)!
+	f.write(buf)!
+	f.flush()
+	f.close()
+	os.rename(tmp_path, backup_path)!
+	return BackupInfo{
+		path:                backup_path
+		size_bytes:          buf.len
+		wal_records_applied: wal_records_applied
+		checksum:            checksum
+		created_unix_micro:  created
+	}
+}
+
 // Verifies a backup artifact header, length, and checksum without restoring it.
 pub fn verify(backup_path string) !BackupInfo {
 	if !os.exists(backup_path) {

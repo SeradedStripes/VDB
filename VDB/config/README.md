@@ -16,6 +16,7 @@ Exactly one of `VDB_PASSWORD` or `VDB_PASSWORD_HASH` is required.
 | `VDB_LOCK_TIMEOUT_MS` | `0` | Milliseconds to wait for the data directory lock held by another process |
 | `VDB_MULTI_WRITER` | `false` | `true` makes every instance open the directory in shared multi-writer mode |
 | `VDB_DRAIN_TIMEOUT_MS` | `30000` | Milliseconds to wait for in-flight connections on shutdown; `0` waits indefinitely |
+| `VDB_REPLICA_UPSTREAM` | unset | `host:port` of a leader to replicate from; makes this instance a read-only follower |
 | `VDB_CONFIG` | unset | Path to a config file whose entries override the environment |
 
 ## Config file
@@ -55,6 +56,16 @@ The WAL grows while several instances run.
 When the last instance detects it is alone, it compacts the WAL automatically.
 Detection uses per-instance presence files locked with flock, so no clocks or heartbeats are involved.
 This mode exists for progressive drains where both containers serve traffic during a deploy.
+
+## Replication
+
+Setting `VDB_REPLICA_UPSTREAM` to a leader address turns this instance into a follower.
+The follower connects to the leader, copies a full snapshot, then tails the leader WAL.
+Replicated statements are applied and written to the follower's own WAL.
+Follower clients can run queries and describe but every mutating statement is rejected as read-only.
+`VDB_PASSWORD` authenticates to the leader, so leader and follower must share it.
+Every reconnect resynchronizes the full snapshot because leader WAL offsets change after compaction.
+Replication requires single-writer mode and is rejected in multi-writer mode.
 
 ## Hot reload
 

@@ -19,6 +19,7 @@ pub:
 	lock_timeout_ms  int
 	drain_timeout_ms int = vdb.default_drain_timeout_ms
 	multi_writer     bool
+	replica_upstream string
 }
 
 // Raw unvalidated settings gathered from env and file sources.
@@ -34,6 +35,7 @@ mut:
 	lock_timeout_ms  string
 	drain_timeout_ms string
 	multi_writer     string
+	replica_upstream string
 }
 
 fn is_decimal(text string) bool {
@@ -59,6 +61,7 @@ fn raw_from_env() RawSettings {
 		lock_timeout_ms:  os.getenv('VDB_LOCK_TIMEOUT_MS')
 		drain_timeout_ms: os.getenv('VDB_DRAIN_TIMEOUT_MS')
 		multi_writer:     os.getenv('VDB_MULTI_WRITER')
+		replica_upstream: os.getenv('VDB_REPLICA_UPSTREAM')
 	}
 }
 
@@ -93,6 +96,7 @@ pub fn parse_config_text(text string) !RawSettings {
 			'lock_timeout_ms' { raw.lock_timeout_ms = value }
 			'drain_timeout_ms' { raw.drain_timeout_ms = value }
 			'multi_writer' { raw.multi_writer = value }
+			'replica_upstream' { raw.replica_upstream = value }
 			else { return error('line ${line_no}: unknown config key ${key}') }
 		}
 	}
@@ -128,6 +132,9 @@ fn merge_settings(base RawSettings, over RawSettings) RawSettings {
 	}
 	if over.multi_writer.len > 0 {
 		merged.multi_writer = over.multi_writer
+	}
+	if over.replica_upstream.len > 0 {
+		merged.replica_upstream = over.replica_upstream
 	}
 	return merged
 }
@@ -222,6 +229,18 @@ fn finalize(raw RawSettings) !Config {
 	}
 	if cfg.password.len > 0 && (cfg.password.len < vdb.password_min_len || cfg.password.len > vdb.password_max_len) {
 		return error('VDB_PASSWORD must be ${vdb.password_min_len} to ${vdb.password_max_len} characters')
+	}
+	if raw.replica_upstream.len > 0 {
+		if !raw.replica_upstream.contains(':') {
+			return error('replica_upstream must be host:port')
+		}
+		if cfg.password.len == 0 {
+			return error('replica_upstream requires VDB_PASSWORD for leader authentication')
+		}
+		cfg = Config{
+			...cfg
+			replica_upstream: raw.replica_upstream
+		}
 	}
 	return cfg
 }

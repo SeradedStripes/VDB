@@ -42,3 +42,11 @@ pub const presence_prefix = 'data.presence.'
 
 // The file name of the maintenance lock coordinating multi-writer compaction.
 pub const maintenance_lock_filename = 'data.maint.lock'
+
+// Replication commands served over the framed protocol.
+pub const repl_info_cmd = 'REPL.INFO'
+pub const repl_snapshot_cmd = 'REPL.SNAPSHOT'
+pub const repl_records_cmd = 'REPL.RECORDS'
+
+// The snapshot chunk size in bytes for replication transfer.
+pub const repl_snapshot_chunk = 65536

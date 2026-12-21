@@ -7,6 +7,7 @@ import logging
 import maintenance
 import networking
 import os
+import replication
 import sync.stdatomic
 import time
 import zero_downtime
@@ -110,6 +111,17 @@ fn main() {
 		server.password_hash = cfg.password_hash
 		server.password = ''
 	}
+	mut follower := replication.Follower{
+		leader_addr: cfg.replica_upstream
+		password:    cfg.password
+		stop_flag:   stdatomic.new_atomic(0)
+	}
+	repl_done := chan bool{cap: 1}
+	if cfg.replica_upstream.len > 0 {
+		server.session.read_only = true
+		go replication.run(mut &server, mut &follower, repl_done)
+		boot_log.info('replica mode', logging.str_field('upstream', cfg.replica_upstream))
+	}
 	os.signal_opt(.int, on_signal) or {}
 	os.signal_opt(.term, on_signal) or {}
 	os.signal_opt(.hup, on_reload) or {}
@@ -145,6 +157,14 @@ fn main() {
 		boot_log.warn('drain timeout', logging.int_field('active', server.active_count()))
 	}
 	_ = <-done
+	if cfg.replica_upstream.len > 0 {
+		follower.stop_flag.store(1)
+		mut waited := 0
+		for repl_done.len == 0 && waited < 110 {
+			time.sleep(100 * time.millisecond)
+			waited++
+		}
+	}
 	networking.close(mut server) or {
 		boot_log.error('shutdown error', logging.str_field('error', err.msg()))
 		exit(1)

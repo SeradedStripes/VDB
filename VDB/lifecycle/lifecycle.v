@@ -26,6 +26,7 @@ pub mut:
 	db            planner.Database
 	wal_records   int
 	opened        bool
+	read_only     bool
 	shared        bool
 	shared_cursor recovery.SharedCursor
 	exec_lock     &sync.Mutex               = unsafe { nil }
@@ -180,10 +181,22 @@ pub fn apply_transaction(mut s Session, mut txn &transactions.Transaction) ! {
 	s.db = candidate
 }
 
+fn is_read_only_statement(stmt vql.Statement) bool {
+	return stmt is vql.Query || stmt is vql.Describe
+}
+
 // Executes a parsed program against the session database.
 // Concurrent executions, checkpoints, and close are serialized by the session lock.
+// A read-only session rejects any mutating statement before execution.
 pub fn execute(mut s Session, program vql.Program) ![]planner.QueryResult {
 	require_open(s)!
+	if s.read_only {
+		for stmt in program.statements {
+			if !is_read_only_statement(stmt) {
+				return error('database is read-only')
+			}
+		}
+	}
 	s.exec_lock.lock()
 	defer {
 		s.exec_lock.unlock()
@@ -428,4 +441,30 @@ pub fn try_solo_compact(mut s Session) bool {
 	s.shared_cursor = recovery.SharedCursor{ pos: 0 }
 	concurrency.release_file_lock(mut maint_lock)
 	return true
+}
+
+// Applies statements replicated from a leader to the session database.
+// Each statement is trial-executed, appended to the local WAL, and then applied.
+// The session read-only flag does not block replication.
+// The local WAL is compacted after many replicated records to bound its size.
+pub fn apply_replicated(mut s Session, statements []string) ! {
+	require_open(s)!
+	s.exec_lock.lock()
+	defer {
+		s.exec_lock.unlock()
+	}
+	if s.shared {
+		return error('replication is not supported in multi-writer mode')
+	}
+	for text in statements {
+		program := vql.parse(text)!
+		mut trial := planner.clone_database(s.db)
+		planner.execute(mut trial, program)!
+		wal.append(s.dir, text)!
+		s.wal_records++
+		planner.execute(mut s.db, program)!
+	}
+	if s.wal_records > 1000 {
+		s.wal_records = recovery.compact(s.db, s.dir, s.wal_records)!
+	}
 }

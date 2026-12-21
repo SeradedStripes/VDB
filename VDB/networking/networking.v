@@ -10,12 +10,14 @@ import os
 import planner
 import protocol
 import security
+import storage
 import sync.stdatomic
 import time
 import transactions
 import types
 import vdb
 import vql
+import wal
 
 // A TCP server driving one owned lifecycle session.
 // Connections are handled in parallel goroutines.
@@ -252,7 +254,101 @@ fn (mut s Server) handle_txn_request(text string, mut txn &transactions.Transact
 	return protocol.encode_success(outcomes)
 }
 
+fn (mut s Server) handle_repl_info() string {
+	applied := storage.applied_records(s.session.dir) or {
+		return protocol.encode_error(err.msg())
+	}
+	records := wal.read_records(s.session.dir) or {
+		return protocol.encode_error(err.msg())
+	}
+	return protocol.encode_success([
+		planner.QueryResult{
+			columns: ['wal_end', 'snapshot_applied', 'resume_offset']
+			rows:    [
+				[
+					types.from_int(i64(records.valid_bytes)),
+					types.from_int(i64(applied)),
+					types.from_int(i64(records.offset_after(applied))),
+				],
+			]
+		},
+	])
+}
+
+fn (mut s Server) handle_repl_snapshot(chunk_idx int) string {
+	if chunk_idx == 0 {
+		lifecycle.checkpoint(mut s.session) or {
+			return protocol.encode_error(err.msg())
+		}
+	}
+	path := os.join_path(s.session.dir, vdb.snapshot_filename)
+	if !os.exists(path) {
+		return protocol.encode_error('no snapshot available')
+	}
+	data := os.read_bytes(path) or {
+		return protocol.encode_error(err.msg())
+	}
+	chunk := vdb.repl_snapshot_chunk
+	total := (data.len + chunk - 1) / chunk
+	if chunk_idx < 0 || chunk_idx >= total {
+		return protocol.encode_error('snapshot chunk out of range')
+	}
+	start := chunk_idx * chunk
+	mut end := start + chunk
+	if end > data.len {
+		end = data.len
+	}
+	return protocol.encode_success([
+		planner.QueryResult{
+			columns: ['chunk', 'total', 'data']
+			rows:    [
+				[
+					types.from_int(i64(chunk_idx)),
+					types.from_int(i64(total)),
+					types.from_string(data[start..end].bytestr()),
+				],
+			]
+		},
+	])
+}
+
+fn (mut s Server) handle_repl_records(from int, max_records int) string {
+	batch := wal.read_batch(s.session.dir, from, max_records, 262144) or {
+		return protocol.encode_error(err.msg())
+	}
+	mut record_rows := [][]types.Value{}
+	for payload in batch.payloads {
+		record_rows << [types.from_string(payload)]
+	}
+	return protocol.encode_success([
+		planner.QueryResult{
+			columns: ['from', 'end', 'count']
+			rows:    [[types.from_int(i64(batch.start)), types.from_int(i64(batch.end)),
+				types.from_int(i64(batch.payloads.len))]]
+		},
+		planner.QueryResult{
+			columns: ['statement']
+			rows:    record_rows
+		},
+	])
+}
+
 fn (mut s Server) handle_request(text string) string {
+	trimmed := text.trim_space()
+	if trimmed == vdb.repl_info_cmd {
+		return s.handle_repl_info()
+	}
+	if trimmed.starts_with(vdb.repl_snapshot_cmd + ' ') {
+		chunk_idx := trimmed[vdb.repl_snapshot_cmd.len + 1..].int()
+		return s.handle_repl_snapshot(chunk_idx)
+	}
+	if trimmed.starts_with(vdb.repl_records_cmd + ' ') {
+		parts := trimmed[vdb.repl_records_cmd.len + 1..].split(' ')
+		if parts.len != 2 {
+			return protocol.encode_error('usage: ${vdb.repl_records_cmd} <from_offset> <max_records>')
+		}
+		return s.handle_repl_records(parts[0].int(), parts[1].int())
+	}
 	start := time.now()
 	outcomes := lifecycle.execute_text(mut s.session, text) or {
 		s.record_request(text, true, elapsed_us(start))
