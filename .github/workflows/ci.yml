@@ -66,7 +66,7 @@ jobs:
       - name: Build VDB
         run: |
           mkdir -p dist
-          v -cc gcc -prod -cflags -static -o dist/VDB VDB/main.v
+          v -cc gcc -enable-globals -prod -cflags -static -o dist/VDB VDB/main.v
           file dist/VDB | grep -q 'statically linked'
       - name: Upload VDB binary
         uses: actions/upload-artifact@v7
