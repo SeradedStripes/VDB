@@ -210,7 +210,7 @@ Every `GROUP BY` column must be selected.
 `LIMIT n` keeps at most `n` result rows and requires a non-negative integer literal.
 A `JOIN` clause may follow the table: `JOIN other ON left /type/ == right` or `LEFT JOIN other ON ...`.
 An `INNER` keyword before `JOIN` is accepted and is the default.
-Only one `JOIN` per query is supported.
+Multiple `JOIN` clauses may chain in order, and each `ON` may reference any table joined so far.
 Self joins are not supported.
 Column references in the select list, `ON`, `WHERE`, and `ORDER BY` may be qualified as `table.column`.
 An unqualified reference that exists in both tables is a parse-time validation error and must be qualified.

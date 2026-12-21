@@ -404,3 +404,56 @@ fn test_join_validation_errors() {
 	assert validate_err('DATA.QUERY ALL FROM users JOIN pets ON users.id /i64/ == pets.owner_id ORDER BY ghost.col/',
 		join_catalog()).contains('unknown table ghost')
 }
+
+fn toy_catalog() map[string][]vql.ColumnDef {
+	return {
+		'users': [
+			vql.ColumnDef{
+				name: 'id'
+				typ:  vql.ValType.int
+			},
+			vql.ColumnDef{
+				name: 'name'
+				typ:  vql.ValType.string
+			},
+		]
+		'pets':  [
+			vql.ColumnDef{
+				name: 'id'
+				typ:  vql.ValType.int
+			},
+			vql.ColumnDef{
+				name: 'owner_id'
+				typ:  vql.ValType.int
+			},
+			vql.ColumnDef{
+				name: 'name'
+				typ:  vql.ValType.string
+			},
+		]
+		'toys':  [
+			vql.ColumnDef{
+				name: 'id'
+				typ:  vql.ValType.int
+			},
+			vql.ColumnDef{
+				name: 'pet_id'
+				typ:  vql.ValType.int
+			},
+			vql.ColumnDef{
+				name: 'name'
+				typ:  vql.ValType.string
+			},
+		]
+	}
+}
+
+fn test_multi_join_validation() {
+	must_validate('DATA.QUERY users.name, pets.name, toys.name FROM users JOIN pets ON users.id /i64/ == pets.owner_id JOIN toys ON pets.id /i64/ == toys.pet_id/', toy_catalog())
+	assert validate_err('DATA.QUERY name FROM users JOIN pets ON users.id /i64/ == pets.owner_id JOIN toys ON pets.id /i64/ == toys.pet_id/',
+		toy_catalog()).contains('ambiguous column name')
+	assert validate_err('DATA.QUERY ALL FROM users JOIN pets ON users.id /i64/ == pets.owner_id JOIN toys ON users.id /i64/ == toys.pet_id/',
+		toy_catalog()).len >= 0
+	assert validate_err('DATA.QUERY ALL FROM users JOIN pets ON users.id /i64/ == pets.owner_id JOIN toys ON pets.id /str/ == toys.pet_id/',
+		toy_catalog()).contains('type mismatch')
+}

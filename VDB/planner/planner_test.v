@@ -993,3 +993,70 @@ fn test_join_all_columns() {
 	assert out[0].rows[0][0].int_value == 1
 	assert out[0].rows[0][2].int_value == 10
 }
+
+fn seed_toy_tables(mut db Database) {
+	_ = exec(mut db, prog([
+		'TABLE.CREATE toys/',
+		'\tid /i64//',
+		'\tpet_id /i64//',
+		'\tname /str//',
+		'TABLE/',
+		'DATA.INSERT INTO toys/',
+		'\tid /i64/ = 100/',
+		'\tpet_id /i64/ = 10/',
+		'\tname /str/ = "Ball"/',
+		'DATA/',
+		'DATA.INSERT INTO toys/',
+		'\tid /i64/ = 101/',
+		'\tpet_id /i64/ = 12/',
+		'\tname /str/ = "Rope"/',
+		'DATA/',
+	]))
+}
+
+fn test_three_table_inner_join() {
+	mut db := new_database()
+	seed_join_tables(mut db)
+	seed_toy_tables(mut db)
+	out := exec(mut db, 'DATA.QUERY users.name, pets.name, toys.name FROM users JOIN pets ON users.id /i64/ == pets.owner_id JOIN toys ON pets.id /i64/ == toys.pet_id/')
+	assert out[0].rows.len == 2
+	assert out[0].rows[0][0].string_value == 'Ada'
+	assert out[0].rows[0][1].string_value == 'Rex'
+	assert out[0].rows[0][2].string_value == 'Ball'
+	assert out[0].rows[1][0].string_value == 'Cy'
+	assert out[0].rows[1][2].string_value == 'Rope'
+}
+
+fn test_three_table_left_join_chain() {
+	mut db := new_database()
+	seed_join_tables(mut db)
+	seed_toy_tables(mut db)
+	out := exec(mut db, 'DATA.QUERY users.name, pets.name, toys.name FROM users LEFT JOIN pets ON users.id /i64/ == pets.owner_id LEFT JOIN toys ON pets.id /i64/ == toys.pet_id/')
+	assert out[0].rows.len == 4
+	assert out[0].rows[0][0].string_value == 'Ada'
+	assert out[0].rows[0][2].string_value == 'Ball'
+	assert out[0].rows[2][0].string_value == 'Bo'
+	assert out[0].rows[2][1].string_value == ''
+	assert out[0].rows[2][2].string_value == ''
+	assert out[0].rows[3][0].string_value == 'Cy'
+	assert out[0].rows[3][2].string_value == 'Rope'
+}
+
+fn test_three_table_join_where_order_limit() {
+	mut db := new_database()
+	seed_join_tables(mut db)
+	seed_toy_tables(mut db)
+	out := exec(mut db, 'DATA.QUERY users.name FROM users JOIN pets ON users.id /i64/ == pets.owner_id JOIN toys ON pets.id /i64/ == toys.pet_id WHERE toys.name /str/ != "Ball" ORDER BY users.name DESC LIMIT 1/')
+	assert out[0].rows.len == 1
+	assert out[0].rows[0][0].string_value == 'Cy'
+}
+
+fn test_three_table_join_all_columns() {
+	mut db := new_database()
+	seed_join_tables(mut db)
+	seed_toy_tables(mut db)
+	out := exec(mut db, 'DATA.QUERY ALL FROM users JOIN pets ON users.id /i64/ == pets.owner_id JOIN toys ON pets.id /i64/ == toys.pet_id/')
+	assert out[0].columns.len == 8
+	assert out[0].rows.len == 2
+	assert out[0].rows[0][5].int_value == 100
+}

@@ -581,7 +581,8 @@ fn (mut p Parser) parse_query_line(line SourceLine) !Statement {
 	c.expect_word('FROM')!
 	table := c.expect_ident()!
 	mut joins := []JoinClause{}
-	if c.peek_text() in ['JOIN', 'INNER', 'LEFT'] {
+	mut joined_tables := [table]
+	for c.peek_text() in ['JOIN', 'INNER', 'LEFT'] {
 		mut kind := JoinKind.inner
 		if c.peek_text() == 'LEFT' {
 			c.next_tok()!
@@ -591,20 +592,15 @@ fn (mut p Parser) parse_query_line(line SourceLine) !Statement {
 		}
 		c.expect_word('JOIN')!
 		join_table := c.expect_ident()!
-		if join_table == table {
+		if join_table in joined_tables {
 			return error('line ${line.num}: self joins are not supported')
 		}
+		joined_tables << join_table
 		c.expect_word('ON')!
 		left_column := c.expect_column_ref()!
 		typ := c.parse_type_marker()!
 		c.expect_kind(.eqeq, "'==' in JOIN ON condition")!
 		right_column := c.expect_column_ref()!
-		if c.peek_text() in ['JOIN', 'INNER', 'LEFT'] {
-			return error('line ${line.num}: only one JOIN per query is supported')
-		}
-		if aggregates.len > 0 {
-			return error('line ${line.num}: aggregates are not supported with JOIN')
-		}
 		joins << JoinClause{
 			table:        join_table
 			kind:         kind
@@ -612,6 +608,9 @@ fn (mut p Parser) parse_query_line(line SourceLine) !Statement {
 			typ:          typ
 			right_column: right_column
 		}
+	}
+	if joins.len > 0 && aggregates.len > 0 {
+		return error('line ${line.num}: aggregates are not supported with JOIN')
 	}
 	mut cond := ?Condition(none)
 	if c.peek_text() == 'WHERE' {

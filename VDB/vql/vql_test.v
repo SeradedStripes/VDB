@@ -773,7 +773,22 @@ fn test_join_parses_and_prints() {
 
 fn test_join_errors() {
 	assert parse_err('DATA.QUERY ALL FROM users JOIN users ON id /i64/ == id/').contains('self joins')
-	assert parse_err('DATA.QUERY ALL FROM users JOIN pets ON id /i64/ == pets.owner_id JOIN pets ON id /i64/ == pets.owner_id/').contains('only one JOIN')
+	assert parse_err('DATA.QUERY ALL FROM users JOIN pets ON id /i64/ == pets.owner_id JOIN pets ON id /i64/ == pets.owner_id/').contains('self joins')
 	assert parse_err('DATA.QUERY COUNT ALL FROM users JOIN pets ON id /i64/ == pets.owner_id/').contains('aggregates are not supported with JOIN')
 	assert parse_err('DATA.QUERY ALL FROM users JOIN pets id /i64/ == pets.owner_id/').contains('ON')
+}
+
+fn test_multi_join_parses_and_prints() {
+	input := 'DATA.QUERY users.name, pets.name, toys.name FROM users JOIN pets ON users.id /i64/ == pets.owner_id LEFT JOIN toys ON pets.id /i64/ == toys.pet_id/'
+	p := must_parse(input)
+	q := as_query(p.statements[0])
+	assert q.joins.len == 2
+	assert q.joins[0].table == 'pets'
+	assert q.joins[1].table == 'toys'
+	assert q.joins[1].kind == JoinKind.left
+	assert program_to_vql(p) == input
+}
+
+fn test_multi_join_self_join_rejected() {
+	assert parse_err('DATA.QUERY ALL FROM users JOIN pets ON id /i64/ == owner_id JOIN users ON id /i64/ == owner_id/').contains('self joins')
 }

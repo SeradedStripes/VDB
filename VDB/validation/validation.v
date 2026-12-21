@@ -85,31 +85,35 @@ fn split_ref(ref string) (string, string) {
 	return ref[..dot], ref[dot + 1..]
 }
 
-fn resolve_join_ref(ref string, base_name string, base []vql.ColumnDef, join_name string, join []vql.ColumnDef) !vql.ColumnDef {
+// One named table schema participating in a query scope.
+struct RefScope {
+	name    string
+	columns []vql.ColumnDef
+}
+
+fn resolve_scoped_ref(ref string, scopes []RefScope) !vql.ColumnDef {
 	table, name := split_ref(ref)
 	if table.len > 0 {
-		if table == base_name {
-			return find_column(base, name) or {
-				return error('unknown column ${name} in table ${base_name}')
-			}
-		}
-		if table == join_name {
-			return find_column(join, name) or {
-				return error('unknown column ${name} in table ${join_name}')
+		for scope in scopes {
+			if scope.name == table {
+				return find_column(scope.columns, name) or {
+					return error('unknown column ${name} in table ${table}')
+				}
 			}
 		}
 		return error('unknown table ${table} in column reference ${ref}')
 	}
-	base_col := find_column(base, name)
-	join_col := find_column(join, name)
-	if base_col != none && join_col != none {
+	mut found := []vql.ColumnDef{}
+	for scope in scopes {
+		if col := find_column(scope.columns, name) {
+			found << col
+		}
+	}
+	if found.len > 1 {
 		return error('ambiguous column ${name}, qualify it with a table name')
 	}
-	if col := base_col {
-		return col
-	}
-	if col := join_col {
-		return col
+	if found.len == 1 {
+		return found[0]
 	}
 	return error('unknown column ${name}')
 }
@@ -131,16 +135,16 @@ fn validate_ordered_operator(col vql.ColumnDef, op vql.CmpOp) ! {
 	}
 }
 
-fn validate_join_condition(cond vql.Condition, base_name string, base []vql.ColumnDef, join_name string, join []vql.ColumnDef) ! {
+fn validate_join_condition(cond vql.Condition, scopes []RefScope) ! {
 	for node in cond.nodes {
 		if node is vql.Comparison {
-			col := resolve_join_ref(node.column, base_name, base, join_name, join)!
+			col := resolve_scoped_ref(node.column, scopes)!
 			if node.typ != col.typ {
 				return error('type mismatch for column ${col.name}: expected ${type_name(col.typ)}, found ${type_name(node.typ)}')
 			}
 			validate_ordered_operator(col, node.op)!
 		} else if node is vql.GroupCondition {
-			validate_join_condition(node.cond, base_name, base, join_name, join)!
+			validate_join_condition(node.cond, scopes)!
 		}
 	}
 }
@@ -216,26 +220,38 @@ fn validate_statement(stmt vql.Statement, mut catalog map[string][]vql.ColumnDef
 	if stmt is vql.Query {
 		schema := require_table(catalog, stmt.table)!
 		if stmt.joins.len > 0 {
-			join := stmt.joins[0]
-			join_schema := require_table(catalog, join.table)!
-			left_col := resolve_side_ref(join.left_column, stmt.table, schema)!
-			right_col := resolve_side_ref(join.right_column, join.table, join_schema)!
-			if left_col.typ != right_col.typ {
-				return error('JOIN ON type mismatch: ${left_col.name} is ${type_name(left_col.typ)} but ${right_col.name} is ${type_name(right_col.typ)}')
-			}
-			if join.typ != left_col.typ {
-				return error('type mismatch in JOIN ON: expected ${type_name(left_col.typ)}, found ${type_name(join.typ)}')
+			mut scopes := [
+				RefScope{
+					name:    stmt.table
+					columns: schema
+				},
+			]
+			for join in stmt.joins {
+				join_schema := require_table(catalog, join.table)!
+				accumulated := scopes.clone()
+				left_col := resolve_scoped_ref(join.left_column, accumulated)!
+				right_col := resolve_side_ref(join.right_column, join.table, join_schema)!
+				if left_col.typ != right_col.typ {
+					return error('JOIN ON type mismatch: ${left_col.name} is ${type_name(left_col.typ)} but ${right_col.name} is ${type_name(right_col.typ)}')
+				}
+				if join.typ != left_col.typ {
+					return error('type mismatch in JOIN ON: expected ${type_name(left_col.typ)}, found ${type_name(join.typ)}')
+				}
+				scopes << RefScope{
+					name:    join.table
+					columns: join_schema
+				}
 			}
 			if !stmt.all {
 				for col_name in stmt.columns {
-					_ := resolve_join_ref(col_name, stmt.table, schema, join.table, join_schema)!
+					_ := resolve_scoped_ref(col_name, scopes)!
 				}
 			}
 			if order := stmt.order_by {
-				_ := resolve_join_ref(order.column, stmt.table, schema, join.table, join_schema)!
+				_ := resolve_scoped_ref(order.column, scopes)!
 			}
 			if cond := stmt.cond {
-				validate_join_condition(cond, stmt.table, schema, join.table, join_schema)!
+				validate_join_condition(cond, scopes)!
 			}
 			return
 		}
