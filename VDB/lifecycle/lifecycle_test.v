@@ -599,3 +599,42 @@ fn test_shared_data_survives_reopen() {
 	assert out[0].rows[0][0].string_value == 'Ada'
 	close(mut s) or { panic(err.msg()) }
 }
+
+fn test_solo_compact_requires_being_alone() {
+	dir := fresh_dir('vdb_lifecycle_solo_compact')
+	mut a := open_shared(dir) or { panic(err.msg()) }
+	mut b := open_shared(dir) or { panic(err.msg()) }
+	_ = exec_text(mut a, create_and_insert())
+	assert try_solo_compact(mut a) == false
+	before := wal.read_records(dir) or { panic(err.msg()) }
+	assert before.payloads.len > 0
+	close(mut b) or { panic(err.msg()) }
+	assert try_solo_compact(mut a) == true
+	after := wal.read_records(dir) or { panic(err.msg()) }
+	assert after.payloads.len == 0
+	out := exec_text(mut a, 'DATA.QUERY name FROM users/')
+	assert out[0].rows.len == 1
+	assert out[0].rows[0][0].string_value == 'Ada'
+	_ = exec_text(mut a, prog([
+		'DATA.INSERT INTO users/',
+		'\tid /i64/ = 2/',
+		'\tname /str/ = "Bo"/',
+		'DATA/',
+	]))
+	close(mut a) or { panic(err.msg()) }
+	mut s := open(dir) or { panic(err.msg()) }
+	out2 := exec_text(mut s, 'DATA.QUERY name FROM users/')
+	assert out2[0].rows.len == 2
+	close(mut s) or { panic(err.msg()) }
+}
+
+fn test_solo_compact_removes_stale_presence() {
+	dir := fresh_dir('vdb_lifecycle_stale_presence')
+	mut a := open_shared(dir) or { panic(err.msg()) }
+	_ = exec_text(mut a, create_and_insert())
+	stale := os.join_path(dir, 'data.presence.999-dead')
+	os.write_file(stale, '') or { panic(err.msg()) }
+	assert try_solo_compact(mut a) == true
+	assert os.exists(stale) == false
+	close(mut a) or { panic(err.msg()) }
+}

@@ -15,6 +15,7 @@ Exactly one of `VDB_PASSWORD` or `VDB_PASSWORD_HASH` is required.
 | `VDB_MAX_WAL_BYTES` | `0` | WAL byte size that triggers compaction when set |
 | `VDB_LOCK_TIMEOUT_MS` | `0` | Milliseconds to wait for the data directory lock held by another process |
 | `VDB_MULTI_WRITER` | `false` | `true` makes every instance open the directory in shared multi-writer mode |
+| `VDB_DRAIN_TIMEOUT_MS` | `30000` | Milliseconds to wait for in-flight connections on shutdown; `0` waits indefinitely |
 | `VDB_CONFIG` | unset | Path to a config file whose entries override the environment |
 
 ## Config file
@@ -50,7 +51,9 @@ Constraint checks therefore see every committed change, and a conflicting write 
 Every instance sharing a directory must run in multi-writer mode.
 Single-writer and multi-writer processes cannot share a directory.
 Checkpointing, compaction, backup, restore, and explicit transactions are rejected in multi-writer mode.
-The WAL grows until all instances stop and a single-writer process compacts it.
+The WAL grows while several instances run.
+When the last instance detects it is alone, it compacts the WAL automatically.
+Detection uses per-instance presence files locked with flock, so no clocks or heartbeats are involved.
 This mode exists for progressive drains where both containers serve traffic during a deploy.
 
 ## Hot reload

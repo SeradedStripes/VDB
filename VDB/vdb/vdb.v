@@ -33,3 +33,12 @@ pub const wal_filename = 'data.wal'
 
 // The current client/server protocol version.
 pub const protocol_version = 1
+
+// The default milliseconds to wait for in-flight connections during shutdown.
+pub const default_drain_timeout_ms = 30000
+
+// The file name prefix of per-instance presence files in multi-writer mode.
+pub const presence_prefix = 'data.presence.'
+
+// The file name of the maintenance lock coordinating multi-writer compaction.
+pub const maintenance_lock_filename = 'data.maint.lock'

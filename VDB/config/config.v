@@ -10,28 +10,30 @@ pub const config_file_env = 'VDB_CONFIG'
 // Runtime settings for the VDB server process.
 pub struct Config {
 pub:
-	data_dir        string = vdb.default_data_dir
-	listen_addr     string = vdb.default_listen_addr
-	password        string
-	password_hash   string
-	max_wal_records int
-	max_wal_bytes   u64
-	lock_timeout_ms int
-	multi_writer    bool
+	data_dir         string = vdb.default_data_dir
+	listen_addr      string = vdb.default_listen_addr
+	password         string
+	password_hash    string
+	max_wal_records  int
+	max_wal_bytes    u64
+	lock_timeout_ms  int
+	drain_timeout_ms int = vdb.default_drain_timeout_ms
+	multi_writer     bool
 }
 
 // Raw unvalidated settings gathered from env and file sources.
 // Empty text means the setting was not provided by a source.
 struct RawSettings {
 mut:
-	data_dir        string
-	listen_addr     string
-	password        string
-	password_hash   string
-	max_wal_records string
-	max_wal_bytes   string
-	lock_timeout_ms string
-	multi_writer    string
+	data_dir         string
+	listen_addr      string
+	password         string
+	password_hash    string
+	max_wal_records  string
+	max_wal_bytes    string
+	lock_timeout_ms  string
+	drain_timeout_ms string
+	multi_writer     string
 }
 
 fn is_decimal(text string) bool {
@@ -48,14 +50,15 @@ fn is_decimal(text string) bool {
 
 fn raw_from_env() RawSettings {
 	return RawSettings{
-		data_dir:        os.getenv('VDB_DATA_DIR')
-		listen_addr:     os.getenv('VDB_LISTEN_ADDR')
-		password:        os.getenv('VDB_PASSWORD')
-		password_hash:   os.getenv('VDB_PASSWORD_HASH')
-		max_wal_records: os.getenv('VDB_MAX_WAL_RECORDS')
-		max_wal_bytes:   os.getenv('VDB_MAX_WAL_BYTES')
-		lock_timeout_ms: os.getenv('VDB_LOCK_TIMEOUT_MS')
-		multi_writer:    os.getenv('VDB_MULTI_WRITER')
+		data_dir:         os.getenv('VDB_DATA_DIR')
+		listen_addr:      os.getenv('VDB_LISTEN_ADDR')
+		password:         os.getenv('VDB_PASSWORD')
+		password_hash:    os.getenv('VDB_PASSWORD_HASH')
+		max_wal_records:  os.getenv('VDB_MAX_WAL_RECORDS')
+		max_wal_bytes:    os.getenv('VDB_MAX_WAL_BYTES')
+		lock_timeout_ms:  os.getenv('VDB_LOCK_TIMEOUT_MS')
+		drain_timeout_ms: os.getenv('VDB_DRAIN_TIMEOUT_MS')
+		multi_writer:     os.getenv('VDB_MULTI_WRITER')
 	}
 }
 
@@ -88,6 +91,7 @@ pub fn parse_config_text(text string) !RawSettings {
 			'max_wal_records' { raw.max_wal_records = value }
 			'max_wal_bytes' { raw.max_wal_bytes = value }
 			'lock_timeout_ms' { raw.lock_timeout_ms = value }
+			'drain_timeout_ms' { raw.drain_timeout_ms = value }
 			'multi_writer' { raw.multi_writer = value }
 			else { return error('line ${line_no}: unknown config key ${key}') }
 		}
@@ -118,6 +122,9 @@ fn merge_settings(base RawSettings, over RawSettings) RawSettings {
 	}
 	if over.lock_timeout_ms.len > 0 {
 		merged.lock_timeout_ms = over.lock_timeout_ms
+	}
+	if over.drain_timeout_ms.len > 0 {
+		merged.drain_timeout_ms = over.drain_timeout_ms
 	}
 	if over.multi_writer.len > 0 {
 		merged.multi_writer = over.multi_writer
@@ -164,6 +171,15 @@ fn finalize(raw RawSettings) !Config {
 		cfg = Config{
 			...cfg
 			lock_timeout_ms: raw.lock_timeout_ms.int()
+		}
+	}
+	if raw.drain_timeout_ms.len > 0 {
+		if !is_decimal(raw.drain_timeout_ms) {
+			return error('drain_timeout_ms must be a non-negative integer')
+		}
+		cfg = Config{
+			...cfg
+			drain_timeout_ms: raw.drain_timeout_ms.int()
 		}
 	}
 	if raw.multi_writer.len > 0 {

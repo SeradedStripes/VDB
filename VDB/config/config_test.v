@@ -11,6 +11,9 @@ fn clear_env() {
 	os.unsetenv('VDB_MAX_WAL_RECORDS')
 	os.unsetenv('VDB_MAX_WAL_BYTES')
 	os.unsetenv('VDB_CONFIG')
+	os.unsetenv('VDB_LOCK_TIMEOUT_MS')
+	os.unsetenv('VDB_DRAIN_TIMEOUT_MS')
+	os.unsetenv('VDB_MULTI_WRITER')
 }
 
 fn test_load_defaults() {
@@ -189,6 +192,24 @@ fn test_load_reads_lock_timeout() {
 	load() or {
 		clear_env()
 		assert err.msg().contains('lock_timeout_ms')
+		return
+	}
+	clear_env()
+	assert false
+}
+
+fn test_load_drain_timeout() {
+	clear_env()
+	os.setenv('VDB_PASSWORD', '1234567890123456', true)
+	cfg := load() or { panic(err.msg()) }
+	assert cfg.drain_timeout_ms == 30000
+	os.setenv('VDB_DRAIN_TIMEOUT_MS', '0', true)
+	cfg2 := load() or { panic(err.msg()) }
+	assert cfg2.drain_timeout_ms == 0
+	os.setenv('VDB_DRAIN_TIMEOUT_MS', 'bad', true)
+	load() or {
+		clear_env()
+		assert err.msg().contains('drain_timeout_ms')
 		return
 	}
 	clear_env()

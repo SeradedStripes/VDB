@@ -117,6 +117,11 @@ fn main() {
 	go run_server(mut &server, done)
 	boot_log.info('vdb ready', logging.str_field('addr', cfg.listen_addr), logging.str_field('dir', cfg.data_dir))
 	for g_stop.load() == 0 {
+		if cfg.multi_writer {
+			if lifecycle.try_solo_compact(mut server.session) {
+				boot_log.info('solo wal compaction complete')
+			}
+		}
 		if g_reload.load() == 1 {
 			g_reload.store(0)
 			mut reload_log := boot_log.child('reload')
@@ -134,7 +139,7 @@ fn main() {
 	}
 	boot_log.info('shutdown signal received')
 	server.stop()
-	if server.wait_drained(10000) {
+	if server.wait_drained(cfg.drain_timeout_ms) {
 		boot_log.info('connections drained')
 	} else {
 		boot_log.warn('drain timeout', logging.int_field('active', server.active_count()))

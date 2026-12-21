@@ -149,8 +149,15 @@ pub fn (s &Server) active_count() int {
 }
 
 // Waits until every connection handler has finished or the timeout expires.
+// A zero or negative timeout waits indefinitely.
 // Returns true when no handlers remain.
 pub fn (s &Server) wait_drained(timeout_ms int) bool {
+	if timeout_ms <= 0 {
+		for s.active_connections.load() > 0 {
+			time.sleep(10 * time.millisecond)
+		}
+		return true
+	}
 	deadline := time.now().add(time.millisecond * timeout_ms)
 	for s.active_connections.load() > 0 {
 		if time.now() > deadline {

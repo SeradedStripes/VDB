@@ -8,7 +8,10 @@ import planner
 import recovery
 import sync
 import transactions
+import vdb
 import vql
+import wal
+import time
 
 // An owned database session bound to one directory.
 // Sessions must be obtained from open, open_with_registry, or open_shared.
@@ -29,6 +32,8 @@ pub mut:
 	registry      &concurrency.DirRegistry  = unsafe { nil }
 	tx            &transactions.Transaction = unsafe { nil }
 	dir_lock      &concurrency.FileGuard    = unsafe { nil }
+	presence_id   string
+	presence      &concurrency.FileGuard = unsafe { nil }
 }
 
 // The sidecar lock file name inside a database directory.
@@ -93,16 +98,36 @@ pub fn open_with_lock_timeout(dir string, mut registry &concurrency.DirRegistry,
 // A single-writer session holding the exclusive lock blocks this.
 // Writes are serialized through the shared WAL lock, and no checkpoint or compaction runs.
 pub fn open_shared(dir string) !Session {
+	return open_shared_with_timeout(dir, 0)
+}
+
+// Opens a database directory for multi-writer mode, waiting up to lock_timeout_ms.
+// Each instance publishes a locked presence file so others can detect it.
+// The maintenance lock is held during recovery so a half-compacted directory is never read.
+pub fn open_shared_with_timeout(dir string, lock_timeout_ms int) !Session {
 	if dir.len == 0 {
 		return error('database directory must not be empty')
 	}
 	os.mkdir_all(dir, mode: 0o700) or {
 		return error('cannot create database directory ${dir}: ${err.msg()}')
 	}
-	mut dir_lock := concurrency.acquire_file_lock(os.join_path(dir, lock_filename), false, 0) or {
+	mut dir_lock := concurrency.acquire_file_lock(os.join_path(dir, lock_filename), false, lock_timeout_ms) or {
 		return error('database ${dir} is open in single-writer mode')
 	}
+	mut maint_lock := concurrency.acquire_file_lock(os.join_path(dir, vdb.maintenance_lock_filename), true, lock_timeout_ms) or {
+		concurrency.release_file_lock(mut dir_lock)
+		return error(err.msg())
+	}
+	presence_id := '${os.getpid()}-${time.now().unix_nano()}'
+	mut presence := concurrency.acquire_file_lock(os.join_path(dir, vdb.presence_prefix + presence_id), true, 0) or {
+		concurrency.release_file_lock(mut maint_lock)
+		concurrency.release_file_lock(mut dir_lock)
+		return error(err.msg())
+	}
+	concurrency.release_file_lock(mut maint_lock)
 	result := recovery.open_shared(dir) or {
+		concurrency.release_file_lock(mut presence)
+		os.rm(os.join_path(dir, vdb.presence_prefix + presence_id)) or {}
 		concurrency.release_file_lock(mut dir_lock)
 		return error(err.msg())
 	}
@@ -117,6 +142,8 @@ pub fn open_shared(dir string) !Session {
 		exec_lock:     concurrency.new_mutex()
 		registry:      concurrency.new_registry()
 		dir_lock:      dir_lock
+		presence_id:   presence_id
+		presence:      presence
 	}
 }
 
@@ -209,6 +236,10 @@ pub fn close(mut s Session) ! {
 	if s.shared {
 		s.tx = unsafe { nil }
 		s.opened = false
+		if s.presence != unsafe { nil } {
+			concurrency.release_file_lock(mut s.presence)
+			os.rm(os.join_path(s.dir, vdb.presence_prefix + s.presence_id)) or {}
+		}
 		concurrency.release_file_lock(mut s.dir_lock)
 		return
 	}
@@ -342,4 +373,54 @@ pub fn restore(mut s Session, backup_path string) !backup.RestoreInfo {
 	s.db = recovered.db
 	s.wal_records = recovered.wal_records
 	return info
+}
+
+// Attempts to compact the WAL when this is the only live multi-writer instance.
+// Presence files locked by live instances block compaction.
+// Stale presence files left by dead instances are removed.
+// The maintenance lock excludes openers and is held for the whole operation.
+// Returns true when the WAL was compacted.
+pub fn try_solo_compact(mut s Session) bool {
+	if !s.opened || !s.shared {
+		return false
+	}
+	s.exec_lock.lock()
+	defer {
+		s.exec_lock.unlock()
+	}
+	mut maint_lock := concurrency.acquire_file_lock(os.join_path(s.dir, vdb.maintenance_lock_filename), true, 0) or {
+		return false
+	}
+	mut alone := true
+	entries := os.ls(s.dir) or { []string{} }
+	for entry in entries {
+		if !entry.starts_with(vdb.presence_prefix) {
+			continue
+		}
+		if entry == vdb.presence_prefix + s.presence_id {
+			continue
+		}
+		path := os.join_path(s.dir, entry)
+		mut other := concurrency.acquire_file_lock(path, true, 0) or {
+			alone = false
+			continue
+		}
+		concurrency.release_file_lock(mut other)
+		os.rm(path) or {}
+	}
+	if !alone {
+		concurrency.release_file_lock(mut maint_lock)
+		return false
+	}
+	records := wal.read_records(s.dir) or {
+		concurrency.release_file_lock(mut maint_lock)
+		return false
+	}
+	recovery.compact(s.db, s.dir, records.payloads.len) or {
+		concurrency.release_file_lock(mut maint_lock)
+		return false
+	}
+	s.shared_cursor = recovery.SharedCursor{ pos: 0 }
+	concurrency.release_file_lock(mut maint_lock)
+	return true
 }
