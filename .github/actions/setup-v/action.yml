@@ -1,0 +1,26 @@
+name: Setup V
+description: Installs V from the prebuilt release archive, caching the installation.
+inputs:
+  version:
+    description: V version to install
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Cache V installation
+      id: cache-v
+      uses: actions/cache@v6
+      with:
+        path: ~/vlang/vlang_linux_x64
+        key: vlang-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}
+    - name: Download V
+      if: steps.cache-v.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        curl -fsSL "https://github.com/vlang/v/releases/download/${{ inputs.version }}/v_linux.zip" -o "$RUNNER_TEMP/v.zip"
+        mkdir -p "$RUNNER_TEMP/v-install" ~/vlang/vlang_linux_x64
+        unzip -q "$RUNNER_TEMP/v.zip" -d "$RUNNER_TEMP/v-install"
+        cp -a "$RUNNER_TEMP/v-install/v/." ~/vlang/vlang_linux_x64/
+    - name: Add V to PATH
+      shell: bash
+      run: echo "$HOME/vlang/vlang_linux_x64" >> "$GITHUB_PATH"

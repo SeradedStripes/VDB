@@ -15,60 +15,58 @@ concurrency:
 permissions:
   contents: read
 
-# Prebuilt release archives are used instead of building V from source because the 0.5.3 source no longer bootstraps against the current upstream vc snapshot.
 env:
+  # Prebuilt release archives are used instead of building V from source because the 0.5.3 source no longer bootstraps against the current upstream vc snapshot.
   V_VERSION: 0.5.3
 
 jobs:
+  shell:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+      - name: Check shell scripts
+        run: sh .github/scripts/check-shell.sh
+
   unit:
     runs-on: ubuntu-24.04
     steps:
       - name: Check out source
         uses: actions/checkout@v7
-      - name: Cache V installation
-        id: cache-v
-        uses: actions/cache@v6
-        with:
-          path: ~/vlang/vlang_linux_x64
-          key: vlang-${{ runner.os }}-${{ runner.arch }}-${{ env.V_VERSION }}
       - name: Set up V
-        if: steps.cache-v.outputs.cache-hit != 'true'
-        run: |
-          curl -fsSL "https://github.com/vlang/v/releases/download/${V_VERSION}/v_linux.zip" -o "$RUNNER_TEMP/v.zip"
-          mkdir -p "$RUNNER_TEMP/v-install" ~/vlang/vlang_linux_x64
-          unzip -q "$RUNNER_TEMP/v.zip" -d "$RUNNER_TEMP/v-install"
-          cp -a "$RUNNER_TEMP/v-install/v/." ~/vlang/vlang_linux_x64/
-      - name: Add V to PATH
-        run: echo "$HOME/vlang/vlang_linux_x64" >> "$GITHUB_PATH"
+        uses: ./.github/actions/setup-v
+        with:
+          version: ${{ env.V_VERSION }}
       - name: Verify formatting
         run: v fmt -verify VDB/
       - name: Run tests
         run: v -cc gcc test VDB/
+
+  repeat:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+      - name: Set up V
+        uses: ./.github/actions/setup-v
+        with:
+          version: ${{ env.V_VERSION }}
+      - name: Repeat concurrency-sensitive suites
+        run: sh .github/scripts/repeat-tests.sh
 
   build:
     runs-on: ubuntu-24.04
     steps:
       - name: Check out source
         uses: actions/checkout@v7
-      - name: Cache V installation
-        id: cache-v
-        uses: actions/cache@v6
-        with:
-          path: ~/vlang/vlang_linux_x64
-          key: vlang-${{ runner.os }}-${{ runner.arch }}-${{ env.V_VERSION }}
       - name: Set up V
-        if: steps.cache-v.outputs.cache-hit != 'true'
-        run: |
-          curl -fsSL "https://github.com/vlang/v/releases/download/${V_VERSION}/v_linux.zip" -o "$RUNNER_TEMP/v.zip"
-          mkdir -p "$RUNNER_TEMP/v-install" ~/vlang/vlang_linux_x64
-          unzip -q "$RUNNER_TEMP/v.zip" -d "$RUNNER_TEMP/v-install"
-          cp -a "$RUNNER_TEMP/v-install/v/." ~/vlang/vlang_linux_x64/
-      - name: Add V to PATH
-        run: echo "$HOME/vlang/vlang_linux_x64" >> "$GITHUB_PATH"
+        uses: ./.github/actions/setup-v
+        with:
+          version: ${{ env.V_VERSION }}
       - name: Build VDB
         run: |
           mkdir -p dist
-          v -cc gcc -enable-globals -prod -cflags -static -o dist/VDB VDB/main.v
+          v -cc gcc -prod -cflags -static -o dist/VDB VDB/main.v
           file dist/VDB | grep -q 'statically linked'
       - name: Upload VDB binary
         uses: actions/upload-artifact@v7
@@ -77,8 +75,30 @@ jobs:
           path: dist/VDB
           if-no-files-found: error
 
+  smoke:
+    needs:
+      - build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+      - name: Set up V
+        uses: ./.github/actions/setup-v
+        with:
+          version: ${{ env.V_VERSION }}
+      - name: Download VDB binary
+        uses: actions/download-artifact@v8
+        with:
+          name: VDB-linux-amd64
+          path: dist
+      - name: Single-writer smoke
+        run: |
+          chmod +x dist/VDB
+          sh .github/scripts/smoke-single-writer.sh dist/VDB
+      - name: Multi-writer smoke
+        run: sh .github/scripts/smoke-multi-writer.sh dist/VDB
+
   images:
-    if: startsWith(github.ref, 'refs/tags/v')
     needs:
       - unit
       - build
@@ -107,6 +127,7 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
       - name: Log in to GHCR
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: docker/login-action@v4
         with:
           registry: ghcr.io
@@ -120,13 +141,14 @@ jobs:
           tags: |
             type=ref,event=tag
             type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+            type=raw,value=ci,enable=${{ !startsWith(github.ref, 'refs/tags/v') }}
       - name: Build and push ${{ matrix.name }} image
         uses: docker/build-push-action@v7
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.file }}
           platforms: linux/amd64
-          push: true
+          push: ${{ startsWith(github.ref, 'refs/tags/v') }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha

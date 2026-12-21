@@ -114,7 +114,8 @@ pub fn open_shared_with_timeout(dir string, lock_timeout_ms int) !Session {
 	mut dir_lock := concurrency.acquire_file_lock(os.join_path(dir, lock_filename), false, lock_timeout_ms) or {
 		return error('database ${dir} is open in single-writer mode')
 	}
-	mut maint_lock := concurrency.acquire_file_lock(os.join_path(dir, vdb.maintenance_lock_filename), true, lock_timeout_ms) or {
+	// The maintenance lock is only ever held briefly, so opening waits well past a transient holder.
+	mut maint_lock := concurrency.acquire_file_lock(os.join_path(dir, vdb.maintenance_lock_filename), true, 60000) or {
 		concurrency.release_file_lock(mut dir_lock)
 		return error(err.msg())
 	}
@@ -413,6 +414,10 @@ pub fn try_solo_compact(mut s Session) bool {
 		return false
 	}
 	records := wal.read_records(s.dir) or {
+		concurrency.release_file_lock(mut maint_lock)
+		return false
+	}
+	if records.payloads.len == 0 && records.total_bytes == 0 {
 		concurrency.release_file_lock(mut maint_lock)
 		return false
 	}
