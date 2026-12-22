@@ -45,3 +45,30 @@ jobs:
           name: benchmark-${{ matrix.db }}
           path: benchmark-results/
           if-no-files-found: warn
+  summary:
+    runs-on: ubuntu-24.04
+    needs: benchmark
+    if: always()
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+      - name: Download results
+        continue-on-error: true
+        uses: actions/download-artifact@v7
+        with:
+          pattern: benchmark-*
+          path: benchmark-results
+          merge-multiple: true
+      - name: Publish benchmark overview
+        if: always()
+        run: |
+          mkdir -p benchmark-results
+          sh .github/scripts/benchmark-summary.sh benchmark-results > benchmark-results/overview.md
+          cat benchmark-results/overview.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload overview
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: benchmark-overview
+          path: benchmark-results/overview.md
+          if-no-files-found: warn
