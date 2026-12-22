@@ -34,6 +34,7 @@ pub mut:
 	pool          &memory.BufferPool
 	table         string
 	locations     []RowLocation
+	location_map  map[i64]int
 	next_row_id   i64
 	last_page_idx int
 	last_chunk    []u8
@@ -138,6 +139,7 @@ fn new_store_shell(dir string, table string) &RowStore {
 		pool:          pool
 		table:         table
 		locations:     []RowLocation{}
+		location_map:  map[i64]int{}
 		next_row_id:   i64(1)
 		last_page_idx: 0
 		last_chunk:    []u8{}
@@ -203,6 +205,7 @@ fn (mut s RowStore) load_existing() ! {
 			if kind == rowstore_live {
 				payload := chunk[offset + 5..offset + 5 + rec_len].bytestr()
 				located := decode_row(payload)!
+				s.location_map[located.row_id] = s.locations.len
 				s.locations << RowLocation{
 					row_id:   located.row_id
 					page_idx: idx
@@ -260,20 +263,15 @@ fn (mut s RowStore) append_record(row_id i64, values []types.Value) !RowLocation
 	s.last_chunk << rowstore_live
 	append_u32_le(mut s.last_chunk, u32(payload.len))
 	s.last_chunk << payload
+	s.location_map[row_id] = s.locations.len
 	s.locations << location
 	s.update_header()!
-	s.pool.put(s.last_page_idx, s.last_chunk)!
-	s.pool.flush()!
+	s.pool.put_shared(s.last_page_idx, s.last_chunk)!
 	return location
 }
 
 fn (mut s RowStore) find_location(row_id i64) int {
-	for idx, loc in s.locations {
-		if loc.row_id == row_id {
-			return idx
-		}
-	}
-	return -1
+	return s.location_map[row_id] or { return -1 }
 }
 
 // Appends a row and returns its newly assigned row id.
@@ -310,10 +308,13 @@ pub fn (mut s RowStore) get(row_id i64) ![]types.Value {
 // Returns every live row in insertion order.
 pub fn (mut s RowStore) scan_all() ![]LocatedRow {
 	mut rows := []LocatedRow{}
-	for loc in s.locations {
-		chunk := s.pool.get(loc.page_idx)!
-		payload := chunk[loc.offset + 5..loc.offset + loc.len].bytestr()
-		rows << decode_row(payload)!
+	mut cursor := s.cursor()
+	for {
+		has_more, row := cursor.next()!
+		if !has_more {
+			break
+		}
+		rows << row
 	}
 	return rows
 }
@@ -336,7 +337,6 @@ pub fn (mut s RowStore) update(row_id i64, values []types.Value) ! {
 		if loc.page_idx == s.last_page_idx {
 			s.last_chunk = chunk.clone()
 		}
-		s.pool.flush()!
 		return
 	}
 	mut old_chunk := s.pool.get(loc.page_idx)!
@@ -348,6 +348,7 @@ pub fn (mut s RowStore) update(row_id i64, values []types.Value) ! {
 	new_loc := s.append_record(row_id, values)!
 	s.locations[idx] = new_loc
 	s.locations = s.locations[..s.locations.len - 1].clone()
+	s.location_map[row_id] = idx
 }
 
 // Deletes one row by tombstoning its record and dropping its location entry.
@@ -363,7 +364,6 @@ pub fn (mut s RowStore) delete(row_id i64) ! {
 	if loc.page_idx == s.last_page_idx {
 		s.last_chunk = chunk.clone()
 	}
-	s.pool.flush()!
 	mut kept := []RowLocation{}
 	for i, existing in s.locations {
 		if i != idx {
@@ -371,6 +371,11 @@ pub fn (mut s RowStore) delete(row_id i64) ! {
 		}
 	}
 	s.locations = kept.clone()
+	mut rebuilt := map[i64]int{}
+	for i, existing in s.locations {
+		rebuilt[existing.row_id] = i
+	}
+	s.location_map = rebuilt
 }
 
 // Flushes all dirty pages to the backing file when one exists.
@@ -383,10 +388,14 @@ pub fn (s RowStore) clone_store() !&RowStore {
 	mut cloned := new_store_shell('', s.table)
 	cloned.last_chunk = header_bytes(1).clone()
 	cloned.pool.put(0, cloned.last_chunk)!
-	for loc in s.locations {
-		mut source := s
-		values := source.get(loc.row_id)!
-		cloned.append_with_id(loc.row_id, values)!
+	mut source := s
+	mut cursor := source.cursor()
+	for {
+		has_more, row := cursor.next()!
+		if !has_more {
+			break
+		}
+		cloned.append_with_id(row.row_id, row.values)!
 	}
 	cloned.next_row_id = s.next_row_id
 	cloned.update_header()!
@@ -439,26 +448,17 @@ pub fn (mut s RowStore) scan_ids(ids []i64) ![]LocatedRow {
 	mut wanted := ids.clone()
 	wanted.sort()
 	mut found := []LocatedRow{}
-	mut wi := 0
 	mut last_page_idx := -1
 	mut last_chunk := []u8{}
-	for loc in s.locations {
-		for wi < wanted.len && wanted[wi] < loc.row_id {
-			wi++
-		}
-		if wi >= wanted.len {
-			break
-		}
-		if wanted[wi] != loc.row_id {
-			continue
-		}
+	for id in wanted {
+		loc_idx := s.location_map[id] or { continue }
+		loc := s.locations[loc_idx]
 		if loc.page_idx != last_page_idx {
 			last_chunk = s.pool.get(loc.page_idx)!
 			last_page_idx = loc.page_idx
 		}
 		payload := last_chunk[loc.offset + 5..loc.offset + loc.len].bytestr()
 		found << decode_row(payload)!
-		wi++
 	}
 	return found
 }

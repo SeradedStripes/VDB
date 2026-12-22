@@ -277,15 +277,13 @@ pub fn decode(text string) !Value {
 // Spaces inside double-quoted strings do not split values.
 pub fn split_values(text string) []string {
 	mut values := []string{}
-	mut cur := ''
-	mut in_str := false
+	mut start := 0
 	mut i := 0
+	mut in_str := false
 	for i < text.len {
 		b := text[i]
 		if in_str {
-			cur += text[i..i + 1]
 			if b == `\\` && i + 1 < text.len {
-				cur += text[i + 1..i + 2]
 				i += 2
 				continue
 			}
@@ -297,19 +295,17 @@ pub fn split_values(text string) []string {
 		}
 		if b == `"` {
 			in_str = true
-			cur += '"'
 			i++
 			continue
 		}
 		if b == ` ` {
-			values << cur
-			cur = ''
+			values << text[start..i]
+			start = i + 1
 			i++
 			continue
 		}
-		cur += text[i..i + 1]
 		i++
 	}
-	values << cur
+	values << text[start..]
 	return values
 }

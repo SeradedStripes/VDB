@@ -1,0 +1,47 @@
+name: Benchmark
+
+on:
+  workflow_dispatch:
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  V_VERSION: 0.5.3
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        db:
+          - vdb
+          - postgres
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+      - name: Set up V
+        uses: ./.github/actions/setup-v
+        with:
+          version: ${{ env.V_VERSION }}
+      - name: Install PostgreSQL
+        if: matrix.db == 'postgres'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql libpq-dev
+      - name: Run benchmark
+        run: sh .github/scripts/benchmark.sh ${{ matrix.db }}
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: benchmark-${{ matrix.db }}
+          path: benchmark-results/
+          if-no-files-found: warn

@@ -196,6 +196,23 @@ pub fn (mut c BufferPool) put(idx int, data []u8) ! {
 	c.touch(idx)
 }
 
+// Stores a page without copying its data.
+// The caller must not mutate the stored slice afterwards unless it stores it again.
+pub fn (mut c BufferPool) put_shared(idx int, data []u8) ! {
+	if data.len > c.chunk_capacity {
+		return error('page cache: data exceeds page capacity on page ${idx}')
+	}
+	if idx !in c.pages {
+		c.evict_if_needed()!
+	}
+	c.pages[idx] = data
+	if idx + 1 > c.max_page {
+		c.max_page = idx + 1
+	}
+	c.dirty[idx] = true
+	c.touch(idx)
+}
+
 // Writes every dirty page to the backing file.
 pub fn (mut c BufferPool) flush() ! {
 	if c.path.len == 0 {

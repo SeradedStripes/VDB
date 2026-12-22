@@ -144,12 +144,20 @@ pub fn execute_shared(mut db planner.Database, dir string, program vql.Program, 
 	}
 	cursor.pos = tail.valid_end
 	validation.validate_with_indexes(program, catalog_of(db), planner.index_specs(db))!
-	mut trial := planner.clone_database(db)
+	mut has_mutation := false
 	for stmt in program.statements {
-		single := vql.Program{
-			statements: [stmt]
+		if is_mutating(stmt) {
+			has_mutation = true
 		}
-		planner.execute(mut trial, single)!
+	}
+	if has_mutation {
+		mut trial := planner.clone_database(db)
+		for stmt in program.statements {
+			single := vql.Program{
+				statements: [stmt]
+			}
+			planner.execute(mut trial, single)!
+		}
 	}
 	mut outcomes := []planner.QueryResult{}
 	for stmt in program.statements {
@@ -180,12 +188,20 @@ pub fn execute(mut db planner.Database, dir string, program vql.Program, wal_rec
 	validation.validate_with_indexes(program, catalog_of(db), planner.index_specs(db))!
 	mut outcomes := []planner.QueryResult{}
 	mut count := wal_records
-	mut trial := planner.clone_database(db)
+	mut has_mutation := false
 	for stmt in program.statements {
-		single := vql.Program{
-			statements: [stmt]
+		if is_mutating(stmt) {
+			has_mutation = true
 		}
-		planner.execute(mut trial, single)!
+	}
+	if has_mutation {
+		mut trial := planner.clone_database(db)
+		for stmt in program.statements {
+			single := vql.Program{
+				statements: [stmt]
+			}
+			planner.execute(mut trial, single)!
+		}
 	}
 	for stmt in program.statements {
 		single := vql.Program{
