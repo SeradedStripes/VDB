@@ -3,6 +3,7 @@ module planner
 import indexing
 import os
 import statistics
+import sync
 import types
 import validation
 import vql
@@ -43,27 +44,35 @@ struct CachedTableStats {
 
 // A version-keyed cache of derived table statistics.
 // Entries are recomputed whenever a table version changes.
+// The lock guards the entry map, so concurrent readers can share one cache.
 @[heap]
 pub struct StatsCache {
 pub mut:
+	mu      &sync.Mutex = unsafe { nil }
 	entries map[string]CachedTableStats
 }
 
 // Creates an empty statistics cache.
 pub fn new_stats_cache() &StatsCache {
 	return &StatsCache{
+		mu:      sync.new_mutex()
 		entries: map[string]CachedTableStats{}
 	}
 }
 
 // Returns cached statistics for the table, computing them on a version change.
+// A cache miss computes outside the lock and then stores the fresh entry.
 fn (mut c StatsCache) get_or_compute(table Table) !statistics.TableStats {
+	c.mu.lock()
 	if table.name in c.entries {
 		entry := c.entries[table.name] or { CachedTableStats{} }
 		if entry.version == table.version {
-			return entry.stats
+			stats := entry.stats
+			c.mu.unlock()
+			return stats
 		}
 	}
+	c.mu.unlock()
 	mut rows := [][]types.Value{}
 	located := located_rows(table)!
 	for located_row in located {
@@ -83,10 +92,12 @@ fn (mut c StatsCache) get_or_compute(table Table) !statistics.TableStats {
 		}
 	}
 	computed := statistics.compute(table.name, table.columns, rows, specs)
+	c.mu.lock()
 	c.entries[table.name] = CachedTableStats{
 		version: table.version
 		stats:   computed
 	}
+	c.mu.unlock()
 	return computed
 }
 
@@ -1765,6 +1776,13 @@ fn execute_statement(stmt vql.Statement, mut db Database, mut outcomes []QueryRe
 // Runtime constraint failures may leave earlier statements of a direct planner program applied.
 pub fn execute(mut db Database, program vql.Program) ![]QueryResult {
 	validation.validate_with_indexes(program, catalog_of(db), index_specs(db))!
+	return execute_prevalidated(mut db, program)!
+}
+
+// Executes a program against an in-memory database without validating it first.
+// The caller must have validated the whole program against the current catalog.
+// Transaction blocks keep their snapshot and rollback behavior.
+pub fn execute_prevalidated(mut db Database, program vql.Program) ![]QueryResult {
 	mut outcomes := []QueryResult{}
 	for stmt in program.statements {
 		execute_statement(stmt, mut db, mut outcomes)!

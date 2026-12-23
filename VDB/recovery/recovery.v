@@ -167,7 +167,7 @@ pub fn execute_shared(mut db planner.Database, dir string, program vql.Program, 
 		if is_mutating(stmt) {
 			wal.append(dir, vql.statement_to_vql(stmt))!
 		}
-		outcomes << planner.execute(mut db, single)!
+		outcomes << planner.execute_prevalidated(mut db, single)!
 	}
 	wal_path := os.join_path(dir, wal.wal_filename)
 	cursor.pos = int(os.file_size(wal_path))
@@ -211,7 +211,7 @@ pub fn execute(mut db planner.Database, dir string, program vql.Program, wal_rec
 			wal.append(dir, vql.statement_to_vql(stmt))!
 			count++
 		}
-		stmt_outcomes := planner.execute(mut db, single)!
+		stmt_outcomes := planner.execute_prevalidated(mut db, single)!
 		outcomes << stmt_outcomes
 	}
 	return ExecResult{

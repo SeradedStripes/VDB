@@ -638,3 +638,52 @@ fn test_solo_compact_removes_stale_presence() {
 	assert os.exists(stale) == false
 	close(mut a) or { panic(err.msg()) }
 }
+
+fn concurrent_query_worker(s &Session, queries int, done chan bool) {
+	mut sess := unsafe { *s }
+	for q := 0; q < queries; q++ {
+		id := (q % 100) + 1
+		out := execute_text(mut sess, 'DATA.QUERY name FROM users WHERE id /i64/ == ${id}/') or {
+			done <- false
+			return
+		}
+		if out[0].rows.len != 1 || out[0].rows[0][0].string_value != 'user-${id}' {
+			done <- false
+			return
+		}
+	}
+	done <- true
+}
+
+fn concurrent_insert_worker(s &Session, done chan bool) {
+	mut sess := unsafe { *s }
+	for id := 101; id <= 150; id++ {
+		execute_text(mut sess, 'DATA.INSERT INTO users/\n\tid /i64/ = ${id}/\n\tname /str/ = "user-${id}"/\nDATA/') or {
+			done <- false
+			return
+		}
+	}
+	done <- true
+}
+
+fn test_concurrent_reads_and_writes() {
+	dir := fresh_dir('vdb_lifecycle_concurrent')
+	mut s := open(dir) or { panic(err.msg()) }
+	_ = exec_text(mut s, 'TABLE.CREATE users/\n\tid /i64//\n\tname /str//\nTABLE/')
+	for id := 1; id <= 100; id++ {
+		_ = exec_text(mut s, 'DATA.INSERT INTO users/\n\tid /i64/ = ${id}/\n\tname /str/ = "user-${id}"/\nDATA/')
+	}
+	_ = exec_text(mut s, 'INDEX.CREATE users_id ON users (id)/')
+	done := chan bool{cap: 16}
+	for w := 0; w < 8; w++ {
+		go concurrent_query_worker(&s, 200, done)
+	}
+	go concurrent_insert_worker(&s, done)
+	for r := 0; r < 9; r++ {
+		ok := <-done
+		assert ok
+	}
+	out := exec_text(mut s, 'DATA.QUERY name FROM users/')
+	assert out[0].rows.len == 150
+	close(mut s) or { panic(err.msg()) }
+}

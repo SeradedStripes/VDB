@@ -22,7 +22,8 @@ import wal
 
 // A TCP server driving one owned lifecycle session.
 // Connections are handled in parallel goroutines.
-// Session execution itself is serialized by the lifecycle session lock.
+// Read-only session execution runs in parallel under the shared side of the session lock.
+// Mutating session execution is serialized by the lifecycle session lock.
 pub struct Server {
 pub mut:
 	addr               string
@@ -179,13 +180,9 @@ pub fn close(mut s Server) ! {
 	lifecycle.close(mut s.session)!
 }
 
-fn latency_boundaries() []f64 {
-	return [50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0]
-}
+const request_latency_boundaries = [50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0]
 
-fn operation_labels() []string {
-	return ['TABLE', 'DATA', 'TX', 'AUTH', 'PING', 'OTHER']
-}
+const operation_kind_labels = ['TABLE', 'DATA', 'TX', 'AUTH', 'PING', 'OTHER']
 
 fn operation_kind(text string) int {
 	t := text.trim_space()
@@ -216,8 +213,8 @@ fn (mut s Server) record_request(text string, failed bool, duration_us f64) {
 	if failed {
 		s.metrics.inc_counter('request_errors_total', 1)
 	}
-	s.metrics.observe_histogram('request_duration_us', latency_boundaries(), duration_us)
-	s.metrics.record_heatmap('ops_by_latency', operation_labels(), operation_kind(text), latency_boundaries(), duration_us) or {}
+	s.metrics.observe_histogram('request_duration_us', request_latency_boundaries, duration_us)
+	s.metrics.record_heatmap('ops_by_latency', operation_kind_labels, operation_kind(text), request_latency_boundaries, duration_us) or {}
 }
 
 pub fn (s &Server) metrics_snapshot() metrics.RegistrySnapshot {

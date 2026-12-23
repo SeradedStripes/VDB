@@ -37,7 +37,8 @@ password='bench-password-16'
 pid_args=''
 client_args=''
 if [ "$db" = 'vdb' ]; then
-	v -cc gcc -enable-globals -o "${work}/VDB" VDB/main.v
+	# The server is built with the production flags used for dist builds.
+	v -cc gcc -enable-globals -prod -o "${work}/VDB" VDB/main.v
 	data_dir="${work}/data"
 	VDB_PASSWORD=$password VDB_DATA_DIR=$data_dir VDB_LISTEN_ADDR=127.0.0.1:0 "${work}/VDB" >"${work}/server.log" 2>&1 &
 	server_pid=$!
@@ -55,7 +56,7 @@ if [ "$db" = 'vdb' ]; then
 	done
 	pid_args="--pid ${server_pid}"
 	client_args="--addr 127.0.0.1:${port} --password ${password}"
-	v -cc gcc -o "${work}/bench" VDB/cmd/vdb_bench/main.v
+	v -cc gcc -prod -o "${work}/bench" VDB/cmd/vdb_bench/main.v
 elif [ "$db" = 'postgres' ]; then
 	pgbin=$(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | head -n 1)
 	if [ -z "$pgbin" ]; then
@@ -70,7 +71,7 @@ elif [ "$db" = 'postgres' ]; then
 	"${pgbin}/createdb" -h 127.0.0.1 -p "$pgport" -U postgres bench
 	pid_args="--pattern postgres.*${pgdata}"
 	client_args="--host 127.0.0.1 --port ${pgport} --user postgres --dbname bench"
-	v -cc gcc -o "${work}/bench" VDB/cmd/pg_bench/main.v
+	v -cc gcc -prod -o "${work}/bench" VDB/cmd/pg_bench/main.v
 else
 	echo "unknown benchmark target ${db}" >&2
 	exit 2

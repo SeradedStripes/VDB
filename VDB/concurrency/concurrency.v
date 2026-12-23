@@ -9,6 +9,12 @@ pub fn new_mutex() &sync.Mutex {
 	return sync.new_mutex()
 }
 
+// Creates a reader-writer mutex for guarding shared mutable state.
+// Readers hold the returned pointer and share it between goroutines.
+pub fn new_rw_mutex() &sync.RwMutex {
+	return sync.new_rwmutex()
+}
+
 // A thread-safe registry of directories owned by open sessions.
 // One registry should be shared by every session in a process.
 @[heap]

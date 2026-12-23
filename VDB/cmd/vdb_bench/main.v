@@ -160,8 +160,10 @@ fn main() {
 		if step_errors > 0 {
 			break
 		}
-		max_clean_rate = step.ops_per_sec
-		max_clean_conc = conc
+		if step.ops_per_sec > max_clean_rate {
+			max_clean_rate = step.ops_per_sec
+			max_clean_conc = conc
+		}
 	}
 	secs := f64(duration_us) / 1000000.0
 	mut rate := f64(0)

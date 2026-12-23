@@ -1,6 +1,7 @@
 module memory
 
 import os
+import sync
 
 // The default physical page size in bytes.
 pub const default_page_size = 4096
@@ -21,8 +22,10 @@ pub:
 
 // An LRU cache of fixed-size snapshot pages backed by one file.
 // Dirty pages are written back on eviction and on flush.
+// Every public operation holds the pool lock, so concurrent readers are safe.
 pub struct BufferPool {
 pub mut:
+	mu             &sync.Mutex = unsafe { nil }
 	path           string
 	capacity       int
 	page_size      int
@@ -49,6 +52,7 @@ pub fn new_pool(path string, capacity int, page_size int) &BufferPool {
 		psize = default_page_size
 	}
 	return &BufferPool{
+		mu:             sync.new_mutex()
 		path:           path
 		capacity:       cap
 		page_size:      psize
@@ -97,14 +101,13 @@ fn fnv1a64(data []u8) u64 {
 }
 
 fn (mut c BufferPool) touch(idx int) {
-	mut kept := []int{}
-	for existing in c.order {
-		if existing != idx {
-			kept << existing
+	for i, existing in c.order {
+		if existing == idx {
+			c.order.delete(i)
+			break
 		}
 	}
-	kept << idx
-	c.order = kept.clone()
+	c.order << idx
 }
 
 fn (mut c BufferPool) write_page(idx int, data []u8) ! {
@@ -166,6 +169,10 @@ fn (c BufferPool) read_page(idx int) ![]u8 {
 
 // Returns a copy of a page, loading it from the backing file on a cache miss.
 pub fn (mut c BufferPool) get(idx int) ![]u8 {
+	c.mu.lock()
+	defer {
+		c.mu.unlock()
+	}
 	if idx in c.pages {
 		c.hits++
 		c.touch(idx)
@@ -182,6 +189,10 @@ pub fn (mut c BufferPool) get(idx int) ![]u8 {
 
 // Stores a page in the cache and marks it dirty.
 pub fn (mut c BufferPool) put(idx int, data []u8) ! {
+	c.mu.lock()
+	defer {
+		c.mu.unlock()
+	}
 	if data.len > c.chunk_capacity {
 		return error('page cache: data exceeds page capacity on page ${idx}')
 	}
@@ -199,6 +210,10 @@ pub fn (mut c BufferPool) put(idx int, data []u8) ! {
 // Stores a page without copying its data.
 // The caller must not mutate the stored slice afterwards unless it stores it again.
 pub fn (mut c BufferPool) put_shared(idx int, data []u8) ! {
+	c.mu.lock()
+	defer {
+		c.mu.unlock()
+	}
 	if data.len > c.chunk_capacity {
 		return error('page cache: data exceeds page capacity on page ${idx}')
 	}
@@ -215,6 +230,10 @@ pub fn (mut c BufferPool) put_shared(idx int, data []u8) ! {
 
 // Writes every dirty page to the backing file.
 pub fn (mut c BufferPool) flush() ! {
+	c.mu.lock()
+	defer {
+		c.mu.unlock()
+	}
 	if c.path.len == 0 {
 		return
 	}
@@ -227,6 +246,10 @@ pub fn (mut c BufferPool) flush() ! {
 
 // Returns access statistics for this cache.
 pub fn (c BufferPool) stats() CacheStats {
+	c.mu.lock()
+	defer {
+		c.mu.unlock()
+	}
 	return CacheStats{
 		hits:      c.hits
 		misses:    c.misses
@@ -242,6 +265,10 @@ pub fn new_memory_pool(capacity int, page_size int) &BufferPool {
 
 // Returns the number of pages in the backing file, or the high-water mark for memory-only pools.
 pub fn (c BufferPool) page_count() int {
+	c.mu.lock()
+	defer {
+		c.mu.unlock()
+	}
 	if c.path.len == 0 {
 		return c.max_page
 	}

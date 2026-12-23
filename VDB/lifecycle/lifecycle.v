@@ -15,7 +15,8 @@ import time
 
 // An owned database session bound to one directory.
 // Sessions must be obtained from open, open_with_registry, or open_shared.
-// Execution, checkpoint, and close are serialized by the session lock.
+// Read-only programs share the session lock so concurrent queries run in parallel.
+// Mutating programs, checkpoint, and close take the lock exclusively.
 // A filesystem lock on the directory prevents incompatible access from other processes.
 // Single-writer sessions hold an exclusive lock.
 // Shared sessions hold a shared lock and serialize writes through the WAL lock.
@@ -29,7 +30,7 @@ pub mut:
 	read_only     bool
 	shared        bool
 	shared_cursor recovery.SharedCursor
-	exec_lock     &sync.Mutex               = unsafe { nil }
+	exec_lock     &sync.RwMutex             = unsafe { nil }
 	registry      &concurrency.DirRegistry  = unsafe { nil }
 	tx            &transactions.Transaction = unsafe { nil }
 	dir_lock      &concurrency.FileGuard    = unsafe { nil }
@@ -88,7 +89,7 @@ pub fn open_with_lock_timeout(dir string, mut registry &concurrency.DirRegistry,
 		db:          result.db
 		wal_records: result.wal_records
 		opened:      true
-		exec_lock:   concurrency.new_mutex()
+		exec_lock:   concurrency.new_rw_mutex()
 		registry:    registry
 		dir_lock:    dir_lock
 	}
@@ -141,7 +142,7 @@ pub fn open_shared_with_timeout(dir string, lock_timeout_ms int) !Session {
 		shared_cursor: recovery.SharedCursor{
 			pos: result.cursor
 		}
-		exec_lock:     concurrency.new_mutex()
+		exec_lock:     concurrency.new_rw_mutex()
 		registry:      concurrency.new_registry()
 		dir_lock:      dir_lock
 		presence_id:   presence_id
@@ -150,11 +151,12 @@ pub fn open_shared_with_timeout(dir string, lock_timeout_ms int) !Session {
 }
 
 // Returns a deep snapshot clone of the committed session database.
+// The clone reads the committed database, so it runs under the shared side of the session lock.
 pub fn snapshot_database(mut s Session) !planner.Database {
 	require_open(s)!
-	s.exec_lock.lock()
+	s.exec_lock.rlock()
 	defer {
-		s.exec_lock.unlock()
+		s.exec_lock.runlock()
 	}
 	return planner.clone_database(s.db)
 }
@@ -186,7 +188,8 @@ fn is_read_only_statement(stmt vql.Statement) bool {
 }
 
 // Executes a parsed program against the session database.
-// Concurrent executions, checkpoints, and close are serialized by the session lock.
+// Programs of only queries and describes share the session lock when no transaction is active and the session is not shared.
+// Mutating programs, shared sessions, checkpoints, and close serialize exclusively.
 // A read-only session rejects any mutating statement before execution.
 pub fn execute(mut s Session, program vql.Program) ![]planner.QueryResult {
 	require_open(s)!
@@ -197,9 +200,24 @@ pub fn execute(mut s Session, program vql.Program) ![]planner.QueryResult {
 			}
 		}
 	}
-	s.exec_lock.lock()
+	mut read_only_program := true
+	for stmt in program.statements {
+		if !is_read_only_statement(stmt) {
+			read_only_program = false
+		}
+	}
+	use_read_lock := read_only_program && !s.shared && (s.tx == unsafe { nil } || !s.tx.is_active())
+	if use_read_lock {
+		s.exec_lock.rlock()
+	} else {
+		s.exec_lock.lock()
+	}
 	defer {
-		s.exec_lock.unlock()
+		if use_read_lock {
+			s.exec_lock.runlock()
+		} else {
+			s.exec_lock.unlock()
+		}
 	}
 	if s.shared {
 		if s.tx != unsafe { nil } && s.tx.is_active() {
@@ -280,11 +298,16 @@ pub fn compact(mut s Session) ! {
 }
 
 // Reports whether the session meets the given compaction policy.
+// The WAL file size is only read when a byte threshold is configured.
 pub fn should_compact(s Session, policy maintenance.CheckpointPolicy) bool {
 	if !s.opened || s.shared {
 		return false
 	}
-	return maintenance.should_compact(s.wal_records, maintenance.wal_size(s.dir), policy)
+	mut wal_bytes := u64(0)
+	if policy.max_wal_bytes > 0 {
+		wal_bytes = maintenance.wal_size(s.dir)
+	}
+	return maintenance.should_compact(s.wal_records, wal_bytes, policy)
 }
 
 // Compacts the session when the policy thresholds are met.
