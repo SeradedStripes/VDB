@@ -187,6 +187,27 @@ pub fn (mut c BufferPool) get(idx int) ![]u8 {
 	return data
 }
 
+// Returns the stored page slice without copying it, loading it from the backing file on a cache miss.
+// The caller must not mutate the returned slice.
+// Concurrent readers may share the slice while no writer stores to the pool.
+pub fn (mut c BufferPool) get_shared(idx int) ![]u8 {
+	c.mu.lock()
+	defer {
+		c.mu.unlock()
+	}
+	if idx in c.pages {
+		c.hits++
+		c.touch(idx)
+		return c.pages[idx] or { return []u8{} }
+	}
+	c.misses++
+	data := c.read_page(idx)!
+	c.evict_if_needed()!
+	c.pages[idx] = data.clone()
+	c.touch(idx)
+	return c.pages[idx] or { return data }
+}
+
 // Stores a page in the cache and marks it dirty.
 pub fn (mut c BufferPool) put(idx int, data []u8) ! {
 	c.mu.lock()

@@ -44,18 +44,18 @@ struct CachedTableStats {
 
 // A version-keyed cache of derived table statistics.
 // Entries are recomputed whenever a table version changes.
-// The lock guards the entry map, so concurrent readers can share one cache.
+// The reader-writer lock guards the entry map, so concurrent readers can share one cache without serializing.
 @[heap]
 pub struct StatsCache {
 pub mut:
-	mu      &sync.Mutex = unsafe { nil }
+	mu      &sync.RwMutex = unsafe { nil }
 	entries map[string]CachedTableStats
 }
 
 // Creates an empty statistics cache.
 pub fn new_stats_cache() &StatsCache {
 	return &StatsCache{
-		mu:      sync.new_mutex()
+		mu:      sync.new_rwmutex()
 		entries: map[string]CachedTableStats{}
 	}
 }
@@ -63,16 +63,16 @@ pub fn new_stats_cache() &StatsCache {
 // Returns cached statistics for the table, computing them on a version change.
 // A cache miss computes outside the lock and then stores the fresh entry.
 fn (mut c StatsCache) get_or_compute(table Table) !statistics.TableStats {
-	c.mu.lock()
+	c.mu.rlock()
 	if table.name in c.entries {
 		entry := c.entries[table.name] or { CachedTableStats{} }
 		if entry.version == table.version {
 			stats := entry.stats
-			c.mu.unlock()
+			c.mu.runlock()
 			return stats
 		}
 	}
-	c.mu.unlock()
+	c.mu.runlock()
 	mut rows := [][]types.Value{}
 	located := located_rows(table)!
 	for located_row in located {

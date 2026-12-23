@@ -299,7 +299,7 @@ pub fn (mut s RowStore) get(row_id i64) ![]types.Value {
 		return error('unknown row id ${row_id} in table ${s.table}')
 	}
 	loc := s.locations[idx]
-	chunk := s.pool.get(loc.page_idx)!
+	chunk := s.pool.get_shared(loc.page_idx)!
 	payload := chunk[loc.offset + 5..loc.offset + loc.len].bytestr()
 	located := decode_row(payload)!
 	return located.values.clone()
@@ -434,7 +434,7 @@ pub fn (mut c RowCursor) next() !(bool, LocatedRow) {
 	loc := c.store.locations[c.pos]
 	c.pos++
 	if loc.page_idx != c.last_page_idx {
-		c.last_chunk = c.store.pool.get(loc.page_idx)!
+		c.last_chunk = c.store.pool.get_shared(loc.page_idx)!
 		c.last_page_idx = loc.page_idx
 	}
 	payload := c.last_chunk[loc.offset + 5..loc.offset + loc.len].bytestr()
@@ -454,7 +454,7 @@ pub fn (mut s RowStore) scan_ids(ids []i64) ![]LocatedRow {
 		loc_idx := s.location_map[id] or { continue }
 		loc := s.locations[loc_idx]
 		if loc.page_idx != last_page_idx {
-			last_chunk = s.pool.get(loc.page_idx)!
+			last_chunk = s.pool.get_shared(loc.page_idx)!
 			last_page_idx = loc.page_idx
 		}
 		payload := last_chunk[loc.offset + 5..loc.offset + loc.len].bytestr()
