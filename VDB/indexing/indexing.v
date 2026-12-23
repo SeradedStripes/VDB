@@ -72,6 +72,11 @@ pub fn (h HashIndex) lookup(value types.Value) []i64 {
 	return bucket.clone()
 }
 
+// Returns the number of distinct indexed values.
+pub fn (h HashIndex) distinct_count() int {
+	return h.entries.len
+}
+
 // Returns the total number of indexed row references.
 pub fn (h HashIndex) len() int {
 	mut total := 0

@@ -122,9 +122,11 @@ pub fn new_database() Database {
 pub fn make_table(dir string, name string, columns []vql.ColumnDef, rows [][]types.Value, row_ids []i64, next_row_id i64, indexes map[string]indexing.HashIndex, sorted_indexes map[string]indexing.BTreeIndex) !Table {
 	mut store := new_row_store(dir, name)!
 	for ri, row in rows {
-		store.append_with_id(row_ids[ri], row)!
+		store.append_bulk(row_ids[ri], row)!
 	}
 	store.next_row_id = next_row_id
+	store.update_header()!
+	store.pool.flush()!
 	return Table{
 		name:           name
 		columns:        columns
@@ -380,6 +382,25 @@ fn indexable_range(table Table, cond vql.Condition) ?RangeLookup {
 	return plan
 }
 
+// Returns index candidate row ids covering every possible match of the condition, if an indexed equality or range applies.
+fn index_candidate_ids(table Table, cond vql.Condition) ?[]i64 {
+	if eq_cmp := indexable_equality(table, cond) {
+		if find_sorted_index_name_for_column(table, eq_cmp.column).len == 0 {
+			idx_name := find_index_name_for_column(table, eq_cmp.column)
+			if idx_name.len > 0 {
+				mut idx := table.indexes[idx_name] or { return none }
+				return idx.lookup(literal_to_value(eq_cmp.value))
+			}
+		}
+	}
+	if range_plan := indexable_range(table, cond) {
+		mut idx := table.sorted_indexes[range_plan.index_name] or { return none }
+		return idx.lookup_range(range_plan.has_lo, range_plan.lo, range_plan.lo_inclusive,
+			range_plan.has_hi, range_plan.hi, range_plan.hi_inclusive)
+	}
+	return none
+}
+
 fn catalog_of(db Database) map[string][]vql.ColumnDef {
 	mut catalog := map[string][]vql.ColumnDef{}
 	for name, table in db.tables {
@@ -468,30 +489,58 @@ fn filler_value(col vql.ColumnDef) types.Value {
 	return value
 }
 
-fn check_unique_scan(table Table, candidate []types.Value) ! {
-	return check_unique_scan_excluding(table, candidate, i64(0))
-}
-
-fn check_unique_scan_excluding(table Table, candidate []types.Value, exclude_row_id i64) ! {
-	mut cursor := table.row_store.cursor()
-	for {
-		has_more, existing_row := cursor.next()!
-		if !has_more {
-			return
-		}
-		if existing_row.row_id == exclude_row_id {
+// Checks every unique column through its index when one exists, falling back to a scan per column.
+fn check_unique(table Table, candidate []types.Value, exclude_row_id i64) ! {
+	for ci, col in table.columns {
+		if !col.unique && !col.primary_key {
 			continue
 		}
-		for ci, col in table.columns {
-			if !col.unique && !col.primary_key {
-				continue
+		if ci >= candidate.len {
+			continue
+		}
+		value := candidate[ci]
+		mut found := false
+		hash_name := find_index_name_for_column(table, col.name)
+		if hash_name.len > 0 {
+			idx := table.indexes[hash_name] or { indexing.new_hash_index(hash_name, table.name, col.name) }
+			for id in idx.lookup(value) {
+				if id != exclude_row_id {
+					found = true
+				}
 			}
-			if ci >= candidate.len || ci >= existing_row.values.len {
-				continue
+		}
+		if !found {
+			sorted_name := find_sorted_index_name_for_column(table, col.name)
+			if sorted_name.len > 0 {
+				idx := table.sorted_indexes[sorted_name] or {
+					indexing.new_btree_index(sorted_name, table.name, '', 16)
+				}
+				for id in idx.lookup(value) {
+					if id != exclude_row_id {
+						found = true
+					}
+				}
 			}
-			if cmp_typed_values(candidate[ci], existing_row.values[ci]) == 0 {
-				return error('unique constraint violated for column ${col.name} in table ${table.name}')
+		}
+		if !found && hash_name.len == 0 && find_sorted_index_name_for_column(table, col.name).len == 0 {
+			mut cursor := table.row_store.cursor()
+			for {
+				has_more, existing_row := cursor.next()!
+				if !has_more {
+					break
+				}
+				if existing_row.row_id == exclude_row_id {
+					continue
+				}
+				if ci < existing_row.values.len
+					&& cmp_typed_values(value, existing_row.values[ci]) == 0 {
+					found = true
+					break
+				}
 			}
+		}
+		if found {
+			return error('unique constraint violated for column ${col.name} in table ${table.name}')
 		}
 	}
 }
@@ -676,8 +725,8 @@ fn execute_create(stmt vql.CreateTable, mut db Database) ! {
 	}
 }
 
-fn execute_insert(stmt vql.Insert, mut db Database) ! {
-	mut table := get_table(db, stmt.table)!
+// Builds the row an insert would store, without mutating the table.
+fn build_insert_row(table Table, stmt vql.Insert) ![]types.Value {
 	mut row := []types.Value{}
 	for ci := 0; ci < table.columns.len; ci++ {
 		row << filler_value(table.columns[ci])
@@ -696,7 +745,13 @@ fn execute_insert(stmt vql.Insert, mut db Database) ! {
 			return error('missing assignment for column ${col.name} in table ${stmt.table}')
 		}
 	}
-	check_unique_scan(table, row)!
+	return row
+}
+
+fn execute_insert(stmt vql.Insert, mut db Database) ! {
+	mut table := get_table(db, stmt.table)!
+	row := build_insert_row(table, stmt)!
+	check_unique(table, row, i64(0))!
 	check_constraints(table, row)!
 	row_id := table.row_store.append(row)!
 	index_add_all(mut table, row_id, row)
@@ -1202,9 +1257,18 @@ fn execute_query(stmt vql.Query, db Database, mut outcomes []QueryResult) ! {
 		if eq_cmp := indexable_equality(table, cond) {
 			if find_sorted_index_name_for_column(table, eq_cmp.column).len == 0 {
 				mut use := true
-				if db.stats_cache != unsafe { nil } {
-					stats := db.stats_cache.get_or_compute(table)!
-					use = should_use_index(stats, statistics.estimate_equality_matches(stats, eq_cmp.column))
+				row_count := table.row_store.row_count()
+				if row_count > small_table_rows {
+					idx_name := find_index_name_for_column(table, eq_cmp.column)
+					mut idx := table.indexes[idx_name] or {
+						indexing.new_hash_index(idx_name, stmt.table, eq_cmp.column)
+					}
+					distinct := idx.distinct_count()
+					mut estimated := f64(row_count) / 2.0
+					if distinct > 0 {
+						estimated = f64(row_count) / f64(distinct)
+					}
+					use = estimated < f64(row_count) * statistics.index_scan_threshold
 				}
 				if use {
 					idx_name := find_index_name_for_column(table, eq_cmp.column)
@@ -1433,8 +1497,26 @@ struct RowUpdate {
 	new    []types.Value
 }
 
-fn execute_update(stmt vql.Update, mut db Database) ! {
-	mut table := get_table(db, stmt.table)!
+fn append_matching_update(table Table, stmt vql.Update, target_idxs []int, target_values []types.Value, located_row LocatedRow, mut updates []RowUpdate) ! {
+	if !eval_condition(stmt.cond, table.columns, located_row.values, stmt.table)! {
+		return
+	}
+	mut candidate := located_row.values.clone()
+	for ti, target_idx in target_idxs {
+		candidate[target_idx] = target_values[ti]
+	}
+	if 5 + encode_row(located_row.row_id, candidate).len > table.row_store.pool.chunk_capacity {
+		return error('row too large for page in table ${table.name}')
+	}
+	updates << RowUpdate{
+		row_id: located_row.row_id
+		old:    located_row.values
+		new:    candidate
+	}
+}
+
+// Gathers and validates every row an update would change, without mutating the table.
+fn gather_updates(table Table, stmt vql.Update) ![]RowUpdate {
 	mut target_idxs := []int{}
 	mut target_values := []types.Value{}
 	for assign in stmt.assignments {
@@ -1447,27 +1529,23 @@ fn execute_update(stmt vql.Update, mut db Database) ! {
 		target_values << value
 	}
 	mut updates := []RowUpdate{}
-	mut cursor := table.row_store.cursor()
-	for {
-		has_more, located_row := cursor.next()!
-		if !has_more {
-			break
+	if cand_ids := index_candidate_ids(table, stmt.cond) {
+		located := table.row_store.scan_ids(cand_ids)!
+		for located_row in located {
+			append_matching_update(table, stmt, target_idxs, target_values, located_row, mut updates)!
 		}
-		if !eval_condition(stmt.cond, table.columns, located_row.values, stmt.table)! {
-			continue
-		}
-		mut candidate := located_row.values.clone()
-		for ti, target_idx in target_idxs {
-			candidate[target_idx] = target_values[ti]
-		}
-		updates << RowUpdate{
-			row_id: located_row.row_id
-			old:    located_row.values
-			new:    candidate
+	} else {
+		mut cursor := table.row_store.cursor()
+		for {
+			has_more, located_row := cursor.next()!
+			if !has_more {
+				break
+			}
+			append_matching_update(table, stmt, target_idxs, target_values, located_row, mut updates)!
 		}
 	}
 	for upd in updates {
-		check_unique_scan_excluding(table, upd.new, upd.row_id)!
+		check_unique(table, upd.new, upd.row_id)!
 		check_constraints(table, upd.new)!
 	}
 	for ci, col in table.columns {
@@ -1484,6 +1562,12 @@ fn execute_update(stmt vql.Update, mut db Database) ! {
 			seen[key] = upd.row_id
 		}
 	}
+	return updates
+}
+
+fn execute_update(stmt vql.Update, mut db Database) ! {
+	mut table := get_table(db, stmt.table)!
+	updates := gather_updates(table, stmt)!
 	for upd in updates {
 		index_remove_all(mut table, upd.row_id, upd.old)
 		table.row_store.update(upd.row_id, upd.new)!
@@ -1493,9 +1577,18 @@ fn execute_update(stmt vql.Update, mut db Database) ! {
 	db.tables[stmt.table] = table
 }
 
-fn execute_delete(stmt vql.Delete, mut db Database) ! {
-	mut table := get_table(db, stmt.table)!
+// Gathers the row ids a delete would remove, without mutating the table.
+fn gather_delete_ids(table Table, stmt vql.Delete) ![]i64 {
 	mut matching := []i64{}
+	if cand_ids := index_candidate_ids(table, stmt.cond) {
+		located := table.row_store.scan_ids(cand_ids)!
+		for located_row in located {
+			if eval_condition(stmt.cond, table.columns, located_row.values, stmt.table)! {
+				matching << located_row.row_id
+			}
+		}
+		return matching
+	}
 	mut cursor := table.row_store.cursor()
 	for {
 		has_more, located_row := cursor.next()!
@@ -1506,6 +1599,12 @@ fn execute_delete(stmt vql.Delete, mut db Database) ! {
 			matching << located_row.row_id
 		}
 	}
+	return matching
+}
+
+fn execute_delete(stmt vql.Delete, mut db Database) ! {
+	mut table := get_table(db, stmt.table)!
+	matching := gather_delete_ids(table, stmt)!
 	for row_id in matching {
 		values := table.row_store.get(row_id)!
 		index_remove_all(mut table, row_id, values)
@@ -1697,6 +1796,32 @@ fn execute_rename_column(stmt vql.RenameColumn, mut db Database) ! {
 	}
 	table.version++
 	db.tables[stmt.table] = table
+}
+
+// Checks that an insert, update, or delete would succeed, without mutating the database.
+// Returns false for statements this fast path does not cover.
+pub fn preflight_statement(db Database, stmt vql.Statement) !bool {
+	if stmt is vql.Insert {
+		table := get_table(db, stmt.table)!
+		row := build_insert_row(table, stmt)!
+		check_unique(table, row, i64(0))!
+		check_constraints(table, row)!
+		if 5 + encode_row(table.row_store.next_row_id, row).len > table.row_store.pool.chunk_capacity {
+			return error('row too large for page in table ${table.name}')
+		}
+		return true
+	}
+	if stmt is vql.Update {
+		table := get_table(db, stmt.table)!
+		_ = gather_updates(table, stmt)!
+		return true
+	}
+	if stmt is vql.Delete {
+		table := get_table(db, stmt.table)!
+		_ = gather_delete_ids(table, stmt)!
+		return true
+	}
+	return false
 }
 
 fn execute_statement(stmt vql.Statement, mut db Database, mut outcomes []QueryResult) ! {

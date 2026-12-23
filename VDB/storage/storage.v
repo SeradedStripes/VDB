@@ -4,6 +4,7 @@ import compression
 import indexing
 import os
 import planner
+import strings
 import types
 import vql
 import vdb
@@ -143,10 +144,11 @@ fn literal_for_value(value types.Value) vql.Literal {
 fn serialize(db planner.Database) !string {
 	mut names := db.tables.keys()
 	names.sort()
-	mut out := 'VDB3\n'
+	mut out := strings.new_builder(65536)
+	out.write_string('VDB3\n')
 	for name in names {
 		table := db.tables[name] or { continue }
-		out += 'TABLE ${name} ${table.columns.len}\n'
+		out.write_string('TABLE ${name} ${table.columns.len}\n')
 		for col in table.columns {
 			mut cline := 'COL ${col.name} ${syntax_type_name(col.typ)}'
 			if col.primary_key {
@@ -167,32 +169,37 @@ fn serialize(db planner.Database) !string {
 			for check in col.checks {
 				cline += ' CHECK ${types.encode(types.from_string(vql.condition_to_vql(check)))}'
 			}
-			out += '${cline}\n'
+			out.write_string('${cline}\n')
 		}
-		out += 'NEXTID ${table.row_store.next_row_id}\n'
-		located := planner.located_rows(table)!
-		for located_row in located {
-			mut line := 'ROW ${located_row.row_id}'
-			for value in located_row.values {
-				line += ' ${types.encode(value)}'
+		out.write_string('NEXTID ${table.row_store.next_row_id}\n')
+		mut store := table.row_store
+		mut cursor := store.cursor()
+		for {
+			has_more, located_row := cursor.next()!
+			if !has_more {
+				break
 			}
-			out += '${line}\n'
+			out.write_string('ROW ${located_row.row_id}')
+			for value in located_row.values {
+				out.write_string(' ${types.encode(value)}')
+			}
+			out.write_string('\n')
 		}
 		mut idx_names := table.indexes.keys()
 		idx_names.sort()
 		for idx_name in idx_names {
 			idx := table.indexes[idx_name] or { continue }
-			out += 'INDEX ${idx.name} ${idx.column} hash\n'
+			out.write_string('INDEX ${idx.name} ${idx.column} hash\n')
 		}
 		mut sorted_names := table.sorted_indexes.keys()
 		sorted_names.sort()
 		for idx_name in sorted_names {
 			idx := table.sorted_indexes[idx_name] or { continue }
-			out += 'INDEX ${idx.name} ${idx.column} btree\n'
+			out.write_string('INDEX ${idx.name} ${idx.column} btree\n')
 		}
-		out += 'ENDTABLE\n'
+		out.write_string('ENDTABLE\n')
 	}
-	return out
+	return out.str()
 }
 
 fn parse_count(text string) ?int {

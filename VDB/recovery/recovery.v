@@ -128,7 +128,7 @@ pub fn open_shared(dir string) !SharedOpenResult {
 // The whole operation runs under the shared WAL lock, so statements from all writers are serialized.
 // Records appended by other writers since the cursor are applied first.
 // A torn WAL tail is truncated before new records are appended.
-// Each mutating statement is trial-executed before it is logged.
+// Each mutating statement is preflighted or trial-executed before it is logged.
 pub fn execute_shared(mut db planner.Database, dir string, program vql.Program, mut cursor SharedCursor) !SharedExecResult {
 	mut guard := wal.lock(dir)!
 	defer {
@@ -151,12 +151,18 @@ pub fn execute_shared(mut db planner.Database, dir string, program vql.Program, 
 		}
 	}
 	if has_mutation {
-		mut trial := planner.clone_database(db)
-		for stmt in program.statements {
-			single := vql.Program{
-				statements: [stmt]
+		mut handled := false
+		if program.statements.len == 1 {
+			handled = planner.preflight_statement(db, program.statements[0])!
+		}
+		if !handled {
+			mut trial := planner.clone_database(db)
+			for stmt in program.statements {
+				single := vql.Program{
+					statements: [stmt]
+				}
+				planner.execute(mut trial, single)!
 			}
-			planner.execute(mut trial, single)!
 		}
 	}
 	mut outcomes := []planner.QueryResult{}
@@ -178,8 +184,9 @@ pub fn execute_shared(mut db planner.Database, dir string, program vql.Program, 
 
 // Executes a program durably against a database directory.
 // The program is validated before anything is logged or applied.
-// Each mutating statement is trial-executed on a cloned database before logging.
-// A statement that fails trial execution is neither logged nor applied.
+// Single insert, update, and delete statements are preflighted in place before logging.
+// Other mutating programs are trial-executed on a cloned database before logging.
+// A statement that fails preflight or trial execution is neither logged nor applied.
 // Each mutating statement is appended to the WAL before it is applied for real.
 // Read-only statements are applied without logging and their outcomes are returned.
 // A transaction block is logged as one record before the block is applied.
@@ -195,12 +202,18 @@ pub fn execute(mut db planner.Database, dir string, program vql.Program, wal_rec
 		}
 	}
 	if has_mutation {
-		mut trial := planner.clone_database(db)
-		for stmt in program.statements {
-			single := vql.Program{
-				statements: [stmt]
+		mut handled := false
+		if program.statements.len == 1 {
+			handled = planner.preflight_statement(db, program.statements[0])!
+		}
+		if !handled {
+			mut trial := planner.clone_database(db)
+			for stmt in program.statements {
+				single := vql.Program{
+					statements: [stmt]
+				}
+				planner.execute(mut trial, single)!
 			}
-			planner.execute(mut trial, single)!
 		}
 	}
 	for stmt in program.statements {

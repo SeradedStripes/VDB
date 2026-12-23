@@ -23,6 +23,7 @@ pub mut:
 	page_idx int
 	offset   int
 	len      int
+	live     bool
 }
 
 // Paged record storage for one table.
@@ -35,6 +36,8 @@ pub mut:
 	table         string
 	locations     []RowLocation
 	location_map  map[i64]int
+	live_count    int
+	deleted_count int
 	next_row_id   i64
 	last_page_idx int
 	last_chunk    []u8
@@ -211,7 +214,9 @@ fn (mut s RowStore) load_existing() ! {
 					page_idx: idx
 					offset:   offset
 					len:      5 + rec_len
+					live:     true
 				}
+				s.live_count++
 				if located.row_id + 1 > s.next_row_id {
 					s.next_row_id = located.row_id + 1
 				}
@@ -245,6 +250,10 @@ fn (mut s RowStore) update_header() ! {
 }
 
 fn (mut s RowStore) append_record(row_id i64, values []types.Value) !RowLocation {
+	return s.append_record_inner(row_id, values, true)!
+}
+
+fn (mut s RowStore) append_record_inner(row_id i64, values []types.Value, update_header bool) !RowLocation {
 	payload := encode_row(row_id, values).bytes()
 	total_len := 5 + payload.len
 	if total_len > s.pool.chunk_capacity {
@@ -259,13 +268,17 @@ fn (mut s RowStore) append_record(row_id i64, values []types.Value) !RowLocation
 		page_idx: s.last_page_idx
 		offset:   s.last_chunk.len
 		len:      total_len
+		live:     true
 	}
 	s.last_chunk << rowstore_live
 	append_u32_le(mut s.last_chunk, u32(payload.len))
 	s.last_chunk << payload
 	s.location_map[row_id] = s.locations.len
 	s.locations << location
-	s.update_header()!
+	s.live_count++
+	if update_header {
+		s.update_header()!
+	}
 	s.pool.put_shared(s.last_page_idx, s.last_chunk)!
 	return location
 }
@@ -282,13 +295,12 @@ pub fn (mut s RowStore) append(values []types.Value) !i64 {
 	return row_id
 }
 
-// Appends a row with a caller-assigned row id, preserving the next-id high-water mark.
-pub fn (mut s RowStore) append_with_id(row_id i64, values []types.Value) ! {
-	s.append_record(row_id, values)!
+// Appends a row with a caller-assigned row id without rewriting the header or flushing per row.
+// Bulk callers update the header and flush once after the last append.
+pub fn (mut s RowStore) append_bulk(row_id i64, values []types.Value) ! {
+	s.append_record_inner(row_id, values, false)!
 	if row_id + 1 > s.next_row_id {
 		s.next_row_id = row_id + 1
-		s.update_header()!
-		s.pool.flush()!
 	}
 }
 
@@ -348,10 +360,31 @@ pub fn (mut s RowStore) update(row_id i64, values []types.Value) ! {
 	new_loc := s.append_record(row_id, values)!
 	s.locations[idx] = new_loc
 	s.locations = s.locations[..s.locations.len - 1].clone()
+	s.live_count--
 	s.location_map[row_id] = idx
 }
 
-// Deletes one row by tombstoning its record and dropping its location entry.
+// Rebuilds the location index without tombstone slots once they dominate it.
+fn (mut s RowStore) maybe_compact_locations() {
+	if s.locations.len < 1024 || s.deleted_count * 2 <= s.locations.len {
+		return
+	}
+	mut kept := []RowLocation{}
+	for existing in s.locations {
+		if existing.live {
+			kept << existing
+		}
+	}
+	s.locations = kept.clone()
+	mut rebuilt := map[i64]int{}
+	for i, existing in s.locations {
+		rebuilt[existing.row_id] = i
+	}
+	s.location_map = rebuilt
+	s.deleted_count = 0
+}
+
+// Deletes one row by tombstoning its record and its location slot.
 pub fn (mut s RowStore) delete(row_id i64) ! {
 	idx := s.find_location(row_id)
 	if idx < 0 {
@@ -364,18 +397,13 @@ pub fn (mut s RowStore) delete(row_id i64) ! {
 	if loc.page_idx == s.last_page_idx {
 		s.last_chunk = chunk.clone()
 	}
-	mut kept := []RowLocation{}
-	for i, existing in s.locations {
-		if i != idx {
-			kept << existing
-		}
-	}
-	s.locations = kept.clone()
-	mut rebuilt := map[i64]int{}
-	for i, existing in s.locations {
-		rebuilt[existing.row_id] = i
-	}
-	s.location_map = rebuilt
+	mut slot := s.locations[idx]
+	slot.live = false
+	s.locations[idx] = slot
+	s.location_map.delete(row_id)
+	s.live_count--
+	s.deleted_count++
+	s.maybe_compact_locations()
 }
 
 // Flushes all dirty pages to the backing file when one exists.
@@ -395,7 +423,7 @@ pub fn (s RowStore) clone_store() !&RowStore {
 		if !has_more {
 			break
 		}
-		cloned.append_with_id(row.row_id, row.values)!
+		cloned.append_bulk(row.row_id, row.values)!
 	}
 	cloned.next_row_id = s.next_row_id
 	cloned.update_header()!
@@ -425,6 +453,9 @@ pub fn (mut s RowStore) cursor() &RowCursor {
 // Advances the cursor.
 // Returns false once every live row has been yielded.
 pub fn (mut c RowCursor) next() !(bool, LocatedRow) {
+	for c.pos < c.store.locations.len && !c.store.locations[c.pos].live {
+		c.pos++
+	}
 	if c.pos >= c.store.locations.len {
 		return false, LocatedRow{
 			row_id: i64(0)
@@ -465,5 +496,5 @@ pub fn (mut s RowStore) scan_ids(ids []i64) ![]LocatedRow {
 
 // Returns the number of live rows without loading row data.
 pub fn (s RowStore) row_count() int {
-	return s.locations.len
+	return s.live_count
 }
