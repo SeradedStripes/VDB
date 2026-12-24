@@ -48,6 +48,13 @@ fn test_report_rendering() {
 		]
 		max_clean_ops_per_sec: 500.0
 		max_clean_concurrency: 1
+		insert_requests:       100
+		insert_errors:         1
+		insert_duration_us:    500000
+		insert_ops_per_sec:    200.0
+		insert_p50_us:         4000
+		insert_p95_us:         6000
+		insert_p99_us:         9000
 		resources:             ResourceUsage{
 			max_rss_kb:   1024
 			cpu_ms_total: 250
@@ -58,11 +65,16 @@ fn test_report_rendering() {
 	assert json.contains('"db":"vdb"')
 	assert json.contains('"requests":100')
 	assert json.contains('"p50_us":50')
+	assert json.contains('"insert_requests":100')
+	assert json.contains('"insert_ops_per_sec":200.0')
+	assert json.contains('"insert_p99_us":9000')
 	assert json.contains('"max_rss_kb":1024')
 	assert json.contains('"concurrency":2')
 	md := report.to_markdown()
 	assert md.contains('### vdb')
 	assert md.contains('p50 / p95 / p99')
+	assert md.contains('insert p50 / p95 / p99')
+	assert md.contains('4.0 ms')
 	assert md.contains('2.0 ms')
 	assert md.contains('| 2 | 0 | 3 |')
 }

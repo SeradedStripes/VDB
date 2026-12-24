@@ -384,7 +384,23 @@ fn (s &Server) password_matches(provided string) bool {
 	return security.constant_time_equal_string(s.password, provided)
 }
 
+fn C.setsockopt(sockfd int, level int, optname int, optval voidptr, optlen u32) int
+
+// Disables Nagle on a connection so small responses are sent immediately.
+// Accepted sockets do not inherit the listener NODELAY setting on Linux.
+fn disable_nagling(conn &net.TcpConn) {
+	$if linux || macos {
+		mut v := 1
+		mut opt := 1
+		$if macos {
+			opt = 4
+		}
+		C.setsockopt(int(conn.sock.handle), 6, opt, &v, u32(sizeof(int)))
+	}
+}
+
 fn (mut s Server) handle_connection(conn &net.TcpConn) ! {
+	disable_nagling(conn)
 	mut decoder := protocol.FrameDecoder{
 		buf: []u8{}
 	}

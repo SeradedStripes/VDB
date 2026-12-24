@@ -1,7 +1,7 @@
 #!/bin/sh
 # Runs the benchmark for one database target and writes results to benchmark-results/.
 # Usage: benchmark.sh <vdb|postgres>
-# Environment: BENCH_REQUESTS, BENCH_ROWS, BENCH_STEP_SECONDS, BENCH_MAX_CONCURRENCY
+# Environment: BENCH_REQUESTS, BENCH_ROWS, BENCH_INSERTS, BENCH_STEP_SECONDS, BENCH_MAX_CONCURRENCY
 set -eu
 
 db=${1:?usage: benchmark.sh <vdb|postgres>}
@@ -29,7 +29,8 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 requests=${BENCH_REQUESTS:-20000}
-rows=${BENCH_ROWS:-1000}
+rows=${BENCH_ROWS:-100000}
+inserts=${BENCH_INSERTS:-5000}
 step_seconds=${BENCH_STEP_SECONDS:-2}
 max_conc=${BENCH_MAX_CONCURRENCY:-32}
 password='bench-password-16'
@@ -83,7 +84,7 @@ sh "${scripts_dir}/bench_sample.sh" --out "$resources_file" --stop-file "$stop_f
 sampler_pid=$!
 
 set +e
-"${work}/bench" $client_args --requests "$requests" --rows "$rows" --step-seconds "$step_seconds" \
+"${work}/bench" $client_args --requests "$requests" --rows "$rows" --inserts "$inserts" --step-seconds "$step_seconds" \
 	--max-concurrency "$max_conc" --resources "$resources_file" --out "${results_dir}/${db}.json" \
 	>"${results_dir}/${db}.md" 2>"${work}/client.err"
 client_status=$?

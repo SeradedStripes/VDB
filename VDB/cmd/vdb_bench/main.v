@@ -13,6 +13,7 @@ mut:
 	conn    &net.TcpConn = unsafe { nil }
 	decoder protocol.FrameDecoder
 	buf     []u8
+	pending []string
 }
 
 fn vdb_open(addr string, password string) !VdbConn {
@@ -32,8 +33,16 @@ fn vdb_open(addr string, password string) !VdbConn {
 	return c
 }
 
-fn (mut c VdbConn) request(payload string) !protocol.DecodedResponse {
+fn (mut c VdbConn) write_frame(payload string) ! {
 	c.conn.write(protocol.encode_frame(payload))!
+}
+
+fn (mut c VdbConn) read_response() !protocol.DecodedResponse {
+	if c.pending.len > 0 {
+		payload := c.pending[0]
+		c.pending.delete(0)
+		return protocol.decode_response(payload)!
+	}
 	for {
 		n := c.conn.read(mut c.buf)!
 		if n == 0 {
@@ -41,9 +50,17 @@ fn (mut c VdbConn) request(payload string) !protocol.DecodedResponse {
 		}
 		payloads := c.decoder.feed(c.buf[..n])!
 		if payloads.len > 0 {
+			if payloads.len > 1 {
+				c.pending = payloads[1..].clone()
+			}
 			return protocol.decode_response(payloads[0])!
 		}
 	}
+}
+
+fn (mut c VdbConn) request(payload string) !protocol.DecodedResponse {
+	c.write_frame(payload)!
+	return c.read_response()!
 }
 
 fn (mut c VdbConn) exec_vql(payload string) !protocol.DecodedResponse {
@@ -58,6 +75,14 @@ fn select_by_id(mut c VdbConn, id int) ! {
 	c.exec_vql('DATA.QUERY name, score FROM bench WHERE id /i64/ == ${id}/')!
 }
 
+fn insert_sql(id int) string {
+	return 'DATA.INSERT INTO bench/
+	id /i64/ = ${id}/
+	name /str/ = "user-${id}"/
+	score /f64/ = ${id}.5/
+DATA/'
+}
+
 fn setup(addr string, password string, rows int) ! {
 	mut c := vdb_open(addr, password)!
 	c.exec_vql('TABLE.CREATE bench/
@@ -65,14 +90,26 @@ fn setup(addr string, password string, rows int) ! {
 	name /str/ NOT NULL/
 	score /f64/ NOT NULL/
 TABLE/')!
-	for id := 1; id <= rows; id++ {
-		c.exec_vql('DATA.INSERT INTO bench/
-	id /i64/ = ${id}/
-	name /str/ = "user-${id}"/
-	score /f64/ = ${id}.5/
-DATA/')!
-	}
+	// The index is created before seeding so inserts maintain it incrementally, matching the PostgreSQL primary key.
 	c.exec_vql('INDEX.CREATE bench_id ON bench (id)/')!
+	// Seeding pipelines insert frames in chunks so a large base stays cheap to build.
+	mut id := 1
+	for id <= rows {
+		mut end := id + 200
+		if end > rows + 1 {
+			end = rows + 1
+		}
+		for chunk_id := id; chunk_id < end; chunk_id++ {
+			c.write_frame(insert_sql(chunk_id))!
+		}
+		for chunk_id := id; chunk_id < end; chunk_id++ {
+			resp := c.read_response()!
+			if !resp.ok {
+				return error('seed insert ${chunk_id} failed: ${resp.error_message}')
+			}
+		}
+		id = end
+	}
 	c.conn.close() or {}
 }
 
@@ -111,6 +148,7 @@ fn main() {
 	password := bench.arg_value('password', '')
 	requests := bench.arg_int('requests', 20000)
 	rows := bench.arg_int('rows', 1000)
+	inserts := bench.arg_int('inserts', 5000)
 	step_seconds := bench.arg_int('step-seconds', 2)
 	max_conc := bench.arg_int('max-concurrency', 32)
 	out_path := bench.arg_value('out', '')
@@ -121,6 +159,22 @@ fn main() {
 	mut conn := vdb_open(addr, password) or {
 		eprintln('connect failed: ${err.msg()}')
 		exit(1)
+	}
+	mut insert_latencies := bench.Latencies{}
+	mut insert_errors := 0
+	insert_start := time.now().unix_micro()
+	for ins := 0; ins < inserts; ins++ {
+		t0 := time.now().unix_micro()
+		conn.exec_vql(insert_sql(rows + 1 + ins)) or {
+			insert_errors++
+			protocol.DecodedResponse{ ok: false }
+		}
+		insert_latencies.record(time.now().unix_micro() - t0)
+	}
+	insert_duration_us := time.now().unix_micro() - insert_start
+	mut insert_rate := f64(0)
+	if insert_duration_us > 0 {
+		insert_rate = f64(inserts) / (f64(insert_duration_us) / 1000000.0)
 	}
 	mut latencies := bench.Latencies{}
 	mut errors := 0
@@ -195,6 +249,13 @@ fn main() {
 		ramp:                  ramp
 		max_clean_ops_per_sec: max_clean_rate
 		max_clean_concurrency: max_clean_conc
+		insert_requests:       inserts
+		insert_errors:         insert_errors
+		insert_duration_us:    insert_duration_us
+		insert_ops_per_sec:    insert_rate
+		insert_p50_us:         insert_latencies.percentile(50)
+		insert_p95_us:         insert_latencies.percentile(95)
+		insert_p99_us:         insert_latencies.percentile(99)
 		resources:             resources
 	}
 	json := report.to_json()

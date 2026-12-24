@@ -136,6 +136,13 @@ pub:
 	ramp                  []RampStep
 	max_clean_ops_per_sec f64
 	max_clean_concurrency int
+	insert_requests       int
+	insert_errors         int
+	insert_duration_us    i64
+	insert_ops_per_sec    f64
+	insert_p50_us         i64
+	insert_p95_us         i64
+	insert_p99_us         i64
 	resources             ResourceUsage
 }
 
@@ -149,7 +156,7 @@ fn f64_1(v f64) string {
 
 // Renders the report as a single JSON object.
 pub fn (r BenchReport) to_json() string {
-	mut out := '{"db":"${json_escape(r.db)}","requests":${r.requests},"errors":${r.errors},"duration_us":${r.duration_us},"ops_per_sec":${f64_1(r.ops_per_sec)},"p50_us":${r.p50_us},"p95_us":${r.p95_us},"p99_us":${r.p99_us},"max_clean_ops_per_sec":${f64_1(r.max_clean_ops_per_sec)},"max_clean_concurrency":${r.max_clean_concurrency},"resources":{"max_rss_kb":${r.resources.max_rss_kb},"cpu_ms_total":${r.resources.cpu_ms_total},"samples":${r.resources.samples}},"ramp":['
+	mut out := '{"db":"${json_escape(r.db)}","requests":${r.requests},"errors":${r.errors},"duration_us":${r.duration_us},"ops_per_sec":${f64_1(r.ops_per_sec)},"p50_us":${r.p50_us},"p95_us":${r.p95_us},"p99_us":${r.p99_us},"max_clean_ops_per_sec":${f64_1(r.max_clean_ops_per_sec)},"max_clean_concurrency":${r.max_clean_concurrency},"insert_requests":${r.insert_requests},"insert_errors":${r.insert_errors},"insert_duration_us":${r.insert_duration_us},"insert_ops_per_sec":${f64_1(r.insert_ops_per_sec)},"insert_p50_us":${r.insert_p50_us},"insert_p95_us":${r.insert_p95_us},"insert_p99_us":${r.insert_p99_us},"resources":{"max_rss_kb":${r.resources.max_rss_kb},"cpu_ms_total":${r.resources.cpu_ms_total},"samples":${r.resources.samples}},"ramp":['
 	for idx, step in r.ramp {
 		if idx > 0 {
 			out += ','
@@ -175,6 +182,10 @@ pub fn (r BenchReport) to_markdown() string {
 	out += '| fixed errors | ${r.errors} |\n'
 	out += '| fixed throughput | ${f64_1(r.ops_per_sec)} req/s |\n'
 	out += '| p50 / p95 / p99 | ${human_us(r.p50_us)} / ${human_us(r.p95_us)} / ${human_us(r.p99_us)} |\n'
+	out += '| insert requests | ${r.insert_requests} |\n'
+	out += '| insert errors | ${r.insert_errors} |\n'
+	out += '| insert throughput | ${f64_1(r.insert_ops_per_sec)} req/s |\n'
+	out += '| insert p50 / p95 / p99 | ${human_us(r.insert_p50_us)} / ${human_us(r.insert_p95_us)} / ${human_us(r.insert_p99_us)} |\n'
 	out += '| max clean ramp throughput | ${f64_1(r.max_clean_ops_per_sec)} req/s at concurrency ${r.max_clean_concurrency} |\n'
 	out += '| server max RSS | ${r.resources.max_rss_kb} KiB |\n'
 	out += '| server CPU | ${r.resources.cpu_ms_total} ms |\n\n'
